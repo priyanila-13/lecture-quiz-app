@@ -16,6 +16,9 @@ build/
 *.db
 *.sqlite
 chroma_db/
+.chromadb/
+*.bin
+*.sqlite3
 
 # Node
 node_modules/
