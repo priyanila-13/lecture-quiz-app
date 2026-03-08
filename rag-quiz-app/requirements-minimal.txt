@@ -1,0 +1,8 @@
+# RAG Quiz System — Minimal Requirements (runs everything as-is)
+# Use this if you just want to run the project without upgrading the ML components
+
+numpy>=1.24.0
+nltk>=3.8
+flask>=3.0.0
+flask-cors>=4.0.0
+python-dotenv>=1.0.0

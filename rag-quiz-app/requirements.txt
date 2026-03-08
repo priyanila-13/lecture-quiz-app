@@ -1,0 +1,34 @@
+# RAG Quiz System — Full Requirements
+# ─────────────────────────────────────────────────────────────────────────────
+# Core (always required)
+numpy>=1.24.0
+
+# ── ML Upgrade 1: Real semantic embeddings ────────────────────────────────────
+# Replaces: TF-IDF + Truncated SVD (128-dim)
+# With:     all-MiniLM-L6-v2 (384-dim, ~80MB, CPU-friendly)
+sentence-transformers>=2.2.2
+
+# ── ML Upgrade 2: Persistent HNSW vector index ────────────────────────────────
+# Replaces: NumPy brute-force cosine search O(n)
+# With:     ChromaDB HNSW graph O(log n), persists to disk automatically
+chromadb>=0.4.0
+
+# ── ML Upgrade 3: Real NLP pipeline ───────────────────────────────────────────
+# Replaces: Regex-based noun phrase extraction
+# With:     spaCy dependency parser + noun_chunks + POS tags
+spacy>=3.7.0
+# After installing spaCy, download the English model:
+#   python -m spacy download en_core_web_sm
+
+# ── ML Upgrade 4: Proper agglomerative clustering ─────────────────────────────
+# Replaces: Greedy pairwise cosine merge
+# With:     sklearn AgglomerativeClustering with cosine affinity + average linkage
+scikit-learn>=1.3.0
+
+# ── API / Backend ──────────────────────────────────────────────────────────────
+flask>=3.0.0
+flask-cors>=4.0.0
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+python-dotenv>=1.0.0
+tqdm>=4.66.0
