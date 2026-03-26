@@ -160,8 +160,8 @@ class HierarchicalRAG:
                 similarity=0.4,
             )
 
-        # Level 4: Anthropic Claude API — only if L1, L2, L3 all failed
-        llm_text = self._call_anthropic(query, concept_id)
+        # Level 4: Groq API — only if L1, L2, L3 all failed
+        llm_text = self._call_groq(query, concept_id)
         return RetrievedExplanation(
             text=llm_text,
             source_level=KnowledgeLevel.LLM,
@@ -178,47 +178,49 @@ class HierarchicalRAG:
             'topic': topic.lower(),
         })
 
-    def _call_anthropic(self, query: str, concept_id: Optional[str] = None) -> str:
+    def _call_groq(self, query: str, concept_id: Optional[str] = None) -> str:
         """
-        Level 4 fallback: call Anthropic Claude API.
-        Only reached when lecture content + approved + curated all failed.
-
-        Requires ANTHROPIC_API_KEY in environment or .env file.
-        Uses only stdlib (urllib) — no extra dependencies.
+        Level 4 fallback: call Groq API.
+        Only reached when lecture + approved + curated all fail.
+        Free key: https://console.groq.com/keys
+        Add to .env: GROQ_API_KEY=gsk_...
         """
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        api_key = os.environ.get("GROQ_API_KEY", "").strip()
 
         if not api_key:
             return (
                 f"This concept ('{query}') was not found in the lecture or curated sources. "
                 f"Please consult your textbook or instructor. "
-                f"(Tip: add ANTHROPIC_API_KEY to your .env file for AI-generated hints.)"
+                f"(Tip: add GROQ_API_KEY to your .env file for AI-generated hints.)"
             )
 
-        # Build a tightly scoped educational prompt
-        system_prompt = (
-            "You are a helpful educational assistant. "
-            "A student is studying and needs a concise, accurate explanation of a concept "
-            "that wasn't covered in their lecture notes. "
-            "Provide a clear 2-3 sentence explanation suitable for a student. "
-            "Be factual and concise. Do not add disclaimers or meta-commentary."
-        )
-        user_message = f"Please explain this concept concisely for a student: {query}"
-
         payload = json.dumps({
-            "model": "claude-haiku-4-5-20251001",   # fast + cheap for hint fallback
-            "max_tokens": 256,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_message}],
+            "model": "llama-3.3-70b-versatile",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a helpful educational assistant. "
+                        "Provide a clear 2-3 sentence explanation of the concept for a student. "
+                        "Be factual and concise. No disclaimers or meta-commentary."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Explain this concept concisely for a student: {query}",
+                },
+            ],
+            "temperature": 0.3,
+            "max_tokens":  256,
         }).encode("utf-8")
 
         req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
+            "https://api.groq.com/openai/v1/chat/completions",
             data=payload,
             headers={
-                "Content-Type":      "application/json",
-                "x-api-key":         api_key,
-                "anthropic-version": "2023-06-01",
+                "Content-Type":  "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
             },
             method="POST",
         )
@@ -226,24 +228,18 @@ class HierarchicalRAG:
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                text = "".join(
-                    block.get("text", "")
-                    for block in data.get("content", [])
-                    if block.get("type") == "text"
-                ).strip()
+                text = data["choices"][0]["message"]["content"].strip()
                 return text if text else f"No explanation available for '{query}'."
 
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="ignore")
-            if e.code == 401:
-                return f"Invalid API key — check your ANTHROPIC_API_KEY in .env. (query: '{query}')"
-            if e.code == 429:
-                return f"API rate limit reached. Please try again shortly. (query: '{query}')"
-            return f"API error {e.code}: {body[:120]}"
+            if e.code == 401: return "Invalid Groq API key — check GROQ_API_KEY in .env."
+            if e.code == 429: return "Groq rate limit reached. Please try again shortly."
+            return f"Groq API error {e.code}: {body[:120]}"
 
         except Exception as e:
             return (
-                f"Could not reach AI service ({type(e).__name__}). "
+                f"Could not reach Groq API ({type(e).__name__}). "
                 f"Please consult your textbook for: '{query}'."
             )
 

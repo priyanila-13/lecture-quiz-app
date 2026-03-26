@@ -1,62 +1,79 @@
 """
 Flask API — RAG Quiz System Backend
 ====================================
-Exposes the full ML pipeline as REST endpoints consumed by the React frontend.
-
-All heavy lifting is done by the local ML modules:
-  - Text processing, segmentation, concept extraction  (Steps 1-5)
-  - Vector embeddings + HNSW index                     (Steps 6-7)
-  - RAG-driven quiz generation                         (Step 8)
-  - Vector-geometry answer evaluation                  (Step 9)
-  - Socratic finite-state machine                      (Step 10)
-  - Hierarchical RAG (L1→L4 escalation)                (Step 11)
-  - Bayesian Knowledge Tracing                         (Step 13)
-
-Claude API is called ONLY at Level 4 of HierarchicalRAG —
-when lecture content + curated materials are genuinely insufficient.
-
 Endpoints:
-  POST /api/process          — load lecture text, run full pipeline
-  GET  /api/status           — current session state
-  POST /api/quiz/generate    — generate quiz from loaded lecture
-  POST /api/quiz/answer      — submit answer, get evaluation + BKT update
-  POST /api/socratic/start   — begin Socratic session for a wrong answer
-  POST /api/socratic/respond — send student response, get next Socratic turn
-  GET  /api/hint/<concept_id>— hierarchical RAG hint (L1→L4)
-  GET  /api/performance      — BKT mastery summary
-  POST /api/reset            — clear session
+  POST /api/process            — load lecture, run full ML pipeline (SSE stream)
+  GET  /api/status             — session state
+  POST /api/quiz/start         — start a new infinite quiz session
+  GET  /api/quiz/next          — get the next question (infinite mode)
+  POST /api/quiz/answer        — submit answer → evaluation + BKT update
+  POST /api/socratic/start     — begin Socratic session (max 3 turns)
+  POST /api/socratic/respond   — advance Socratic FSM
+  GET  /api/hint/<question_id> — hierarchical RAG hint (L1→L4)
+  GET  /api/performance        — BKT mastery summary
+  POST /api/reset              — clear session
+  GET  /api/debug              — diagnose API key / connectivity
 """
 
-import os
-import sys
-import uuid
-import json
-import time
-from dataclasses import asdict
+import os, sys, json, time
 from typing import Optional
+
+# ── Load .env FIRST — before any other imports ────────────────────────────────
+def _load_env():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    cwd        = os.getcwd()
+    candidates = [
+        os.path.join(script_dir, '.env'),        # same folder as api.py  ← correct for flat layout
+        os.path.join(cwd, '.env'),               # current working directory
+        os.path.join(script_dir, '..', '.env'),  # one level up
+        os.path.join(cwd, '..', '.env'),
+    ]
+    for candidate in candidates:
+        path = os.path.normpath(candidate)
+        if os.path.exists(path):
+            loaded = []
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith('#') or '=' not in line:
+                            continue
+                        k, _, v = line.partition('=')
+                        k = k.strip(); v = v.strip().strip('"').strip("'")
+                        if k:
+                            os.environ[k] = v
+                            loaded.append(k)
+                print(f"[ENV] Loaded: {path}")
+                print(f"[ENV] Keys:   {loaded}")
+            except Exception as e:
+                print(f"[ENV] Error reading {path}: {e}")
+            return
+    print("[ENV] WARNING: No .env file found!")
+
+_load_env()
+# ─────────────────────────────────────────────────────────────────────────────
 
 from flask import Flask, request, jsonify, Response, stream_with_context
 from flask_cors import CORS
 
-# ── Add core to path ──────────────────────────────────────────────────────────
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'core'))
 
 from text_processor import TextProcessor
 from topic_segmenter import TopicSegmenter
 from concept_extractor import ConceptExtractor
 from vector_store import VectorStore
-from quiz_generator import QuizGenerator, QuizConfig, QuizQuestion
-from evaluator import AnswerEvaluator, SocraticSaboteur, AttemptTracker, ErrorType
-from personalization import HierarchicalRAG, BayesianKnowledgeTracer, KnowledgeLevel
+from quiz_generator import QuizGenerator, QuizConfig, QuizQuestion, ConceptSequencer
+from evaluator import AnswerEvaluator, SocraticSaboteur, AttemptTracker
+from personalization import HierarchicalRAG, BayesianKnowledgeTracer
 
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
+SOCRATIC_MAX_TURNS = 3   # reveal after this many failed attempts
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# SESSION STATE
-# In production this would be per-user (Redis / DB).
-# For local dev, a single global session is sufficient.
+# SESSION
 # ══════════════════════════════════════════════════════════════════════════════
 
 class Session:
@@ -64,30 +81,26 @@ class Session:
         self.reset()
 
     def reset(self):
-        self.lecture_text: Optional[str] = None
-        self.segments = []
-        self.concepts = []
+        self.lecture_text   = None
+        self.segments       = []
+        self.concepts       = []
+        self.store          = None
+        self.quiz_generator = None
+        self.evaluator      = None
+        self.saboteur       = SocraticSaboteur()
+        self.tracker        = AttemptTracker()
+        self.rag            = None
+        self.bkt            = BayesianKnowledgeTracer()
 
-        # ML components — recreated fresh per lecture load
-        self.store: Optional[VectorStore] = None
-        self.quiz_generator: Optional[QuizGenerator] = None
-        self.evaluator: Optional[AnswerEvaluator] = None
-        self.saboteur = SocraticSaboteur()
-        self.tracker = AttemptTracker()
-        self.rag: Optional[HierarchicalRAG] = None
-        self.bkt = BayesianKnowledgeTracer()
-
-        # Active quiz state
-        self.questions: list = []             # list of QuizQuestion
-        self.question_map: dict = {}          # id → QuizQuestion
-        self.socratic_sessions: dict = {}     # question_id → SocraticSession
-
-        self.loaded = False
+        # Infinite quiz state
+        self.quiz_config        = None      # QuizConfig
+        self.question_number    = 0         # 0-indexed, drives Bloom cycling
+        self.question_map       = {}        # id → QuizQuestion
+        self.socratic_sessions  = {}        # question_id → SocraticSession
+        self.loaded             = False
 
 
 SESSION = Session()
-
-# ── Reusable processors (stateless, safe to share) ───────────────────────────
 TEXT_PROCESSOR = TextProcessor()
 SEGMENTER      = TopicSegmenter(window_size=2, sensitivity=0.9)
 EXTRACTOR      = ConceptExtractor()
@@ -107,182 +120,158 @@ def question_to_dict(q: QuizQuestion) -> dict:
         "difficulty":   q.difficulty,
         "concept_id":   q.concept_id,
         "concept_name": q.concept_name,
-        "generated_by": q.generated_by,   # "claude" | "fallback"
-        # NOTE: correct answer is NOT sent to frontend until submitted
+        "generated_by": q.generated_by,
+        # correct answer withheld until submitted
     }
 
-def question_to_dict_with_answer(q: QuizQuestion) -> dict:
-    d = question_to_dict(q)
-    d["correct_answer"] = q.correct_answer
-    d["correct_index"]  = q.correct_index
-    d["explanation"]    = q.explanation
-    return d
-
-def err(msg: str, code: int = 400):
+def err(msg, code=400):
     return jsonify({"error": msg}), code
+
+def get_bkt_masteries() -> dict:
+    """Return {concept_id: p_mastery} for BKT-driven recycling."""
+    masteries = {}
+    for c in SESSION.concepts:
+        state = SESSION.bkt.get_mastery(c.id)
+        masteries[c.id] = state.P_mastery if state else 0.0
+    return masteries
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: POST /api/process
-# Runs the full ML pipeline on submitted lecture text.
-# Streams progress events so the frontend can show a live log.
+# POST /api/process — SSE streaming pipeline
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/process", methods=["POST"])
 def process_lecture():
     data = request.get_json(force=True)
     text = (data.get("text") or "").strip()
-
     if not text:
         return err("No text provided")
     if len(text.split()) < 30:
-        return err("Text too short — please provide at least 30 words")
+        return err("Text too short — need at least 30 words")
 
     def generate():
-        """Server-Sent Events stream so UI shows live processing log."""
-        def send(event: str, payload: dict):
+        def send(event, payload):
             return f"data: {json.dumps({'event': event, **payload})}\n\n"
 
         SESSION.reset()
         SESSION.lecture_text = text
 
-        # ── Step 1-2: Text processing ──────────────────────────────────────
         yield send("step", {"step": 1, "msg": "Cleaning and tokenising text..."})
         chunks = TEXT_PROCESSOR.process(text)
         yield send("step", {"step": 1, "msg": f"✓ {len(chunks)} sentences extracted", "done": True})
 
-        # ── Step 3: Topic segmentation ────────────────────────────────────
         yield send("step", {"step": 2, "msg": "Segmenting into topic blocks (TextTiling)..."})
         segments = SEGMENTER.segment(chunks)
         SESSION.segments = segments
-        seg_titles = [s.title for s in segments]
-        yield send("step", {"step": 2, "msg": f"✓ {len(segments)} topic segments found: {', '.join(seg_titles)}", "done": True})
+        yield send("step", {"step": 2, "msg": f"✓ {len(segments)} topic segments: {', '.join(s.title for s in segments)}", "done": True})
 
-        # ── Steps 4-5: Concept extraction + Bloom ────────────────────────
-        yield send("step", {"step": 3, "msg": "Extracting concepts (keyphrase + definition detection + Bloom classification)..."})
+        yield send("step", {"step": 3, "msg": "Extracting concepts and definitions..."})
         concepts = EXTRACTOR.extract_all(segments)
         SESSION.concepts = concepts
-        concept_names = [c.canonical_name for c in concepts]
-        yield send("step", {"step": 3, "msg": f"✓ {len(concepts)} concepts extracted: {', '.join(concept_names)}", "done": True})
+        yield send("step", {"step": 3, "msg": f"✓ {len(concepts)} concepts: {', '.join(c.canonical_name for c in concepts)}", "done": True})
 
         if not concepts:
-            yield send("error", {"msg": "No concepts could be extracted. Please provide more detailed content."})
+            yield send("error", {"msg": "No concepts found. Please provide more detailed content."})
             return
 
-        # ── Steps 6-7: Vector embeddings + index ─────────────────────────
-        yield send("step", {"step": 4, "msg": "Building semantic vector index (TF-IDF + SVD / sentence-transformers)..."})
+        yield send("step", {"step": 4, "msg": "Building semantic vector index..."})
         store = VectorStore()
         store.build(concepts)
         SESSION.store = store
+        yield send("step", {"step": 4, "msg": f"✓ Vector index ready ({store.encoder.n_components}-dim, {store.backend})", "done": True})
 
-        backend = store.backend
-        dims    = store.encoder.n_components
-        yield send("step", {"step": 4, "msg": f"✓ Vector index ready — {dims}-dim embeddings, backend: {backend}", "done": True})
-
-        # ── Steps 8-10: Quiz engine, evaluator, Socratic ──────────────────
-        yield send("step", {"step": 5, "msg": "Initialising quiz engine, answer evaluator, Socratic FSM, BKT..."})
+        yield send("step", {"step": 5, "msg": "Initialising quiz engine, evaluator, Socratic FSM, BKT..."})
         SESSION.quiz_generator = QuizGenerator(store)
         SESSION.evaluator      = AnswerEvaluator(store)
         SESSION.rag            = HierarchicalRAG(store)
-
         for concept in concepts:
             SESSION.bkt.initialize_concept(concept.id, concept.canonical_name)
-
         SESSION.loaded = True
         yield send("step", {"step": 5, "msg": "✓ All systems ready", "done": True})
 
-        # ── Final summary ─────────────────────────────────────────────────
-        concept_summary = [
-            {
-                "id":         c.id,
-                "name":       c.canonical_name,
-                "bloom":      c.bloom_level,
-                "difficulty": c.difficulty,
-                "keywords":   c.keywords[:4],
-            }
-            for c in concepts
-        ]
         yield send("ready", {
-            "num_concepts":  len(concepts),
-            "num_segments":  len(segments),
-            "concepts":      concept_summary,
-            "embeddings":    f"{dims}-dim ({backend})",
+            "num_concepts": len(concepts),
+            "num_segments": len(segments),
+            "concepts": [
+                {"id": c.id, "name": c.canonical_name, "difficulty": c.difficulty}
+                for c in concepts
+            ],
+            "embeddings": f"{store.encoder.n_components}-dim ({store.backend})",
         })
 
     return Response(
         stream_with_context(generate()),
         mimetype="text/event-stream",
-        headers={
-            "Cache-Control":    "no-cache",
-            "X-Accel-Buffering": "no",
-        }
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: GET /api/status
+# POST /api/quiz/start — initialise an infinite quiz session
 # ══════════════════════════════════════════════════════════════════════════════
 
-@app.route("/api/status", methods=["GET"])
-def status():
+@app.route("/api/quiz/start", methods=["POST"])
+def quiz_start():
     if not SESSION.loaded:
-        return jsonify({"loaded": False})
-    return jsonify({
-        "loaded":       True,
-        "num_concepts": len(SESSION.concepts),
-        "concepts":     [{"id": c.id, "name": c.canonical_name, "bloom": c.bloom_level, "difficulty": c.difficulty} for c in SESSION.concepts],
-    })
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: POST /api/quiz/generate
-# Step 8: RAG-driven quiz generation
-# ══════════════════════════════════════════════════════════════════════════════
-
-@app.route("/api/quiz/generate", methods=["POST"])
-def generate_quiz():
-    if not SESSION.loaded:
-        return err("No lecture loaded. Call /api/process first.", 400)
+        return err("No lecture loaded. Call /api/process first.")
 
     data = request.get_json(force=True)
+    difficulty  = data.get("difficulty", "easy").lower()
+    topic_focus = data.get("topic_focus") or None
 
-    config = QuizConfig(
-        question_types = data.get("question_types", ["MCQ", "TRUE_FALSE", "FILL_BLANK"]),
-        difficulty     = data.get("difficulty", "mixed"),
-        bloom_levels   = data.get("bloom_levels", ["Remember", "Understand", "Apply"]),
-        num_questions  = min(int(data.get("num_questions", 5)), 15),
-        topic_focus    = data.get("topic_focus"),
-    )
+    if difficulty not in ("easy", "medium", "hard"):
+        difficulty = "easy"
 
-    questions = SESSION.quiz_generator.generate_quiz(config)
-    SESSION.questions   = questions
-    SESSION.question_map = {q.id: q for q in questions}
+    SESSION.quiz_config     = QuizConfig(difficulty=difficulty, topic_focus=topic_focus)
+    SESSION.question_number = 0
+    SESSION.question_map    = {}
     SESSION.socratic_sessions = {}
 
-    # ── Log generation source for easy verification ───────────────────────────
-    claude_count   = sum(1 for q in questions if q.generated_by == "claude")
-    fallback_count = len(questions) - claude_count
-    print(f"\n[Quiz] {len(questions)} questions generated: "
-          f"{claude_count} by Claude API, {fallback_count} by fallback templates")
-    for q in questions:
-        tag = "🤖 Claude  " if q.generated_by == "claude" else "📋 template"
-        print(f"  [{tag}] [{q.question_type}] {q.question_text[:60]}...")
+    # Reset sequencer for a fresh run
+    SESSION.quiz_generator.sequencer = ConceptSequencer(SESSION.store.all_concepts())
 
-    return jsonify({
-        "questions": [question_to_dict(q) for q in questions],
-        "total":     len(questions),
-    })
+    return jsonify({"ok": True, "difficulty": difficulty, "topic_focus": topic_focus})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: POST /api/quiz/answer
-# Steps 9 + 13: Evaluate answer → diagnose error type → update BKT
+# GET /api/quiz/next — fetch the next question in the infinite quiz
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/quiz/next", methods=["GET"])
+def quiz_next():
+    if not SESSION.loaded:
+        return err("No lecture loaded.")
+    if SESSION.quiz_config is None:
+        return err("Quiz not started. Call /api/quiz/start first.")
+
+    bkt_masteries = get_bkt_masteries()
+
+    q = SESSION.quiz_generator.next_question(
+        config          = SESSION.quiz_config,
+        question_number = SESSION.question_number,
+        bkt_masteries   = bkt_masteries,
+    )
+
+    if not q:
+        return err("No more concepts available.", 404)
+
+    SESSION.question_map[q.id] = q
+    SESSION.question_number   += 1
+
+    tag = "🤖 Claude" if q.generated_by == "claude" else "📋 template"
+    print(f"[Quiz Q{SESSION.question_number}] [{tag}] [{q.bloom_level}] [{q.question_type}] {q.question_text[:60]}...")
+
+    return jsonify(question_to_dict(q))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/quiz/answer — evaluate answer + update BKT
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/quiz/answer", methods=["POST"])
 def submit_answer():
     if not SESSION.loaded:
-        return err("No lecture loaded", 400)
+        return err("No lecture loaded.")
 
     data       = request.get_json(force=True)
     q_id       = data.get("question_id")
@@ -296,24 +285,21 @@ def submit_answer():
     if not question:
         return err(f"Unknown question id: {q_id}", 404)
 
-    # ── Step 9: Vector-geometry evaluation ───────────────────────────────────
     evaluation = SESSION.evaluator.evaluate(question, answer, time_taken)
     SESSION.tracker.record(question, answer, evaluation, time_taken)
-
-    # ── Step 13: BKT update ───────────────────────────────────────────────────
     SESSION.bkt.update(question.concept_id, evaluation.is_correct)
     mastery = SESSION.bkt.get_mastery(question.concept_id)
 
     return jsonify({
-        "is_correct":          evaluation.is_correct,
-        "error_type":          evaluation.error_type.value,
-        "similarity_correct":  round(evaluation.similarity_to_correct, 3),
-        "similarity_concept":  round(evaluation.similarity_to_concept, 3),
-        "feedback":            evaluation.feedback,
-        "needs_remediation":   evaluation.needs_remediation,
-        "correct_answer":      question.correct_answer,
-        "correct_index":       question.correct_index,
-        "explanation":         question.explanation,
+        "is_correct":         evaluation.is_correct,
+        "error_type":         evaluation.error_type.value,
+        "similarity_correct": round(evaluation.similarity_to_correct, 3),
+        "similarity_concept": round(evaluation.similarity_to_concept, 3),
+        "feedback":           evaluation.feedback,
+        "needs_remediation":  evaluation.needs_remediation,
+        "correct_answer":     question.correct_answer,
+        "correct_index":      question.correct_index,
+        "explanation":        question.explanation,
         "bkt": {
             "concept_id":   question.concept_id,
             "concept_name": question.concept_name,
@@ -325,127 +311,111 @@ def submit_answer():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: POST /api/socratic/start
-# Step 10: Begin Socratic FSM session after wrong answer
+# POST /api/socratic/start
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/socratic/start", methods=["POST"])
 def socratic_start():
     if not SESSION.loaded:
-        return err("No lecture loaded", 400)
+        return err("No lecture loaded.")
 
-    data       = request.get_json(force=True)
-    q_id       = data.get("question_id")
-    wrong_ans  = data.get("wrong_answer", "")
+    data      = request.get_json(force=True)
+    q_id      = data.get("question_id")
+    wrong_ans = data.get("wrong_answer", "")
 
     question = SESSION.question_map.get(q_id)
     if not question:
         return err(f"Unknown question id: {q_id}", 404)
 
-    # Create fresh Socratic session
     soc_session = SESSION.saboteur.start_session(question)
     SESSION.socratic_sessions[q_id] = soc_session
 
-    # Build a dummy "wrong" evaluation to feed the FSM
     evaluation = SESSION.evaluator.evaluate(question, wrong_ans or "wrong", 0)
-
-    turn, updated = SESSION.saboteur.next_turn(
-        soc_session, question, wrong_ans, evaluation
-    )
+    turn, updated = SESSION.saboteur.next_turn(soc_session, question, wrong_ans, evaluation)
     SESSION.socratic_sessions[q_id] = updated
+
+    complete = SESSION.saboteur.is_session_complete(updated) or updated.turn_count >= SOCRATIC_MAX_TURNS
 
     return jsonify({
         "state":      turn.state.name,
         "state_num":  turn.state.value,
         "prompt":     turn.prompt,
         "hint_given": turn.hint_given,
-        "reveal":     turn.reveal,
-        "complete":   SESSION.saboteur.is_session_complete(updated),
+        "reveal":     turn.reveal or complete,
+        "complete":   complete,
     })
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: POST /api/socratic/respond
-# Step 10: Process student Socratic response, advance FSM
+# POST /api/socratic/respond
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/socratic/respond", methods=["POST"])
 def socratic_respond():
     if not SESSION.loaded:
-        return err("No lecture loaded", 400)
+        return err("No lecture loaded.")
 
-    data       = request.get_json(force=True)
-    q_id       = data.get("question_id")
-    response   = (data.get("response") or "").strip()
+    data     = request.get_json(force=True)
+    q_id     = data.get("question_id")
+    response = (data.get("response") or "").strip()
 
-    question   = SESSION.question_map.get(q_id)
+    question    = SESSION.question_map.get(q_id)
     soc_session = SESSION.socratic_sessions.get(q_id)
 
     if not question:
         return err(f"Unknown question id: {q_id}", 404)
     if not soc_session:
-        return err("No active Socratic session for this question. Call /api/socratic/start first.", 400)
+        return err("No active Socratic session. Call /api/socratic/start first.")
     if not response:
         return err("response is required")
 
-    # Re-evaluate student's latest attempt
     evaluation = SESSION.evaluator.evaluate(question, response, 0)
 
-    # If correct now — confirm and close
+    # Correct — resolve immediately
     if evaluation.is_correct:
         SESSION.bkt.update(question.concept_id, True)
         return jsonify({
             "resolved":  True,
-            "prompt":    f"That's it! {question.explanation}",
+            "prompt":    f"That's correct! {question.explanation}",
             "reveal":    True,
             "complete":  True,
             "state":     "RESOLVED",
             "state_num": -1,
         })
 
-    # Advance FSM
-    turn, updated = SESSION.saboteur.next_turn(
-        soc_session, question, response, evaluation
-    )
+    turn, updated = SESSION.saboteur.next_turn(soc_session, question, response, evaluation)
     SESSION.socratic_sessions[q_id] = updated
 
+    # Enforce 3-turn hard cap
+    force_reveal = updated.turn_count >= SOCRATIC_MAX_TURNS
+    complete     = SESSION.saboteur.is_session_complete(updated) or force_reveal
+
     return jsonify({
-        "resolved":  False,
-        "state":     turn.state.name,
-        "state_num": turn.state.value,
-        "prompt":    turn.prompt,
+        "resolved":   False,
+        "state":      turn.state.name,
+        "state_num":  turn.state.value,
+        "prompt":     turn.prompt if not force_reveal else f"The answer is: {question.correct_answer}. {question.explanation}",
         "hint_given": turn.hint_given,
-        "reveal":    turn.reveal,
-        "complete":  SESSION.saboteur.is_session_complete(updated),
+        "reveal":     turn.reveal or force_reveal,
+        "complete":   complete,
     })
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: GET /api/hint/<question_id>
-# Step 11: Hierarchical RAG — L1 lecture → L2 approved → L3 curated → L4 LLM
-# Claude is only called at Level 4 when local content is genuinely insufficient
+# GET /api/hint/<question_id> — hierarchical RAG
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/hint/<question_id>", methods=["GET"])
 def get_hint(question_id):
     if not SESSION.loaded:
-        return err("No lecture loaded", 400)
+        return err("No lecture loaded.")
 
     question = SESSION.question_map.get(question_id)
     if not question:
         return err(f"Unknown question id: {question_id}", 404)
 
-    result = SESSION.rag.retrieve(
-        query=question.concept_name,
-        concept_id=question.concept_id,
-    )
-
-    source_labels = {
-        1: "lecture",
-        2: "approved",
-        3: "curated",
-        4: "ai_generated",
-    }
+    result = SESSION.rag.retrieve(query=question.concept_name, concept_id=question.concept_id)
+    source_labels = {1: "lecture", 2: "approved", 3: "curated", 4: "ai_generated"}
 
     return jsonify({
         "text":         result.text,
@@ -457,18 +427,16 @@ def get_hint(question_id):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: GET /api/performance
-# Step 13: BKT mastery summary + weak concept recommendations
+# GET /api/performance — BKT summary
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/performance", methods=["GET"])
 def performance():
     if not SESSION.loaded:
-        return err("No lecture loaded", 400)
+        return err("No lecture loaded.")
 
     summary = SESSION.bkt.summary()
 
-    # Per-concept mastery detail
     concept_mastery = []
     for c in SESSION.concepts:
         state = SESSION.bkt.get_mastery(c.id)
@@ -476,26 +444,22 @@ def performance():
             concept_mastery.append({
                 "concept_id":   c.id,
                 "concept_name": c.canonical_name,
-                "bloom":        c.bloom_level,
                 "p_mastery":    round(state.P_mastery, 3),
                 "label":        state.mastery_label,
                 "attempts":     state.attempts,
                 "accuracy":     round(state.accuracy, 3),
-                "history":      state.history[-10:],  # last 10 attempts
+                "history":      state.history[-10:],
             })
 
-    # Error breakdown from tracker
-    errors = SESSION.tracker.error_breakdown()
-
-    # Next recommended concept
     all_ids    = [c.id for c in SESSION.concepts]
     next_id    = SESSION.bkt.recommend_next(all_ids)
     next_state = SESSION.bkt.get_mastery(next_id) if next_id else None
 
     return jsonify({
-        "summary":        summary,
+        "summary":         summary,
         "concept_mastery": concept_mastery,
-        "error_breakdown": errors,
+        "error_breakdown": SESSION.tracker.error_breakdown(),
+        "questions_asked": SESSION.question_number,
         "recommended_next": {
             "concept_id":   next_id,
             "concept_name": next_state.concept_name if next_state else None,
@@ -505,17 +469,38 @@ def performance():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ENDPOINT: GET /api/debug
-# Tests API key loading and makes a minimal live Claude API call
-# Visit http://localhost:5000/api/debug in your browser to diagnose issues
+# GET /api/status
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/status", methods=["GET"])
+def status():
+    if not SESSION.loaded:
+        return jsonify({"loaded": False})
+    return jsonify({
+        "loaded":       True,
+        "num_concepts": len(SESSION.concepts),
+        "concepts":     [{"id": c.id, "name": c.canonical_name} for c in SESSION.concepts],
+    })
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/reset
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/reset", methods=["POST"])
+def reset():
+    SESSION.reset()
+    return jsonify({"ok": True})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /api/debug — diagnose API key and connectivity
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/debug", methods=["GET"])
 def debug():
-    import urllib.request as ur
-    import urllib.error
+    import urllib.request as ur, urllib.error
 
-    # ── Check .env loading ────────────────────────────────────────────────────
     env_paths = []
     for candidate in [
         os.path.join(os.path.dirname(__file__), '.env'),
@@ -525,47 +510,42 @@ def debug():
         p = os.path.normpath(candidate)
         env_paths.append({"path": p, "exists": os.path.exists(p)})
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
     key_status = {
         "found":   bool(api_key),
-        "preview": f"sk-...{api_key[-6:]}" if api_key else "NOT SET",
+        "preview": f"gsk_...{api_key[-6:]}" if api_key else "NOT SET",
         "length":  len(api_key),
+        "env_var": "GROQ_API_KEY",
     }
 
-    # ── Make a minimal live API call ──────────────────────────────────────────
-    api_test = {"attempted": False, "success": False, "error": None, "response_preview": None}
-
+    api_test = {"attempted": False, "success": False, "error": None, "response": None}
     if api_key:
         api_test["attempted"] = True
         payload = json.dumps({
-            "model":      "claude-haiku-4-5-20251001",
-            "max_tokens": 20,
-            "messages":   [{"role": "user", "content": "Reply with the single word: WORKING"}],
+            "model": "llama-3.3-70b-versatile",
+            "messages": [{"role": "user", "content": "Reply with the single word: WORKING"}],
+            "max_tokens": 10,
         }).encode("utf-8")
-
         req = ur.Request(
-            "https://api.anthropic.com/v1/messages",
+            "https://api.groq.com/openai/v1/chat/completions",
             data=payload,
             headers={
-                "Content-Type":      "application/json",
-                "x-api-key":         api_key,
-                "anthropic-version": "2023-06-01",
+                "Content-Type":  "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
             },
             method="POST",
         )
         try:
             with ur.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                text = "".join(
-                    b.get("text","") for b in data.get("content",[])
-                    if b.get("type")=="text"
-                )
-                api_test["success"]          = True
-                api_test["response_preview"] = text.strip()
+                text = data["choices"][0]["message"]["content"].strip()
+                api_test["success"]  = True
+                api_test["response"] = text
         except ur.HTTPError as e:
             api_test["error"] = f"HTTP {e.code}: {e.read().decode('utf-8','ignore')[:200]}"
         except ur.URLError as e:
-            api_test["error"] = f"URLError: {e.reason} — likely SSL issue on Windows. Run: pip install certifi"
+            api_test["error"] = f"URLError: {e.reason} — SSL issue? Run: pip install certifi"
         except Exception as e:
             api_test["error"] = f"{type(e).__name__}: {e}"
 
@@ -578,22 +558,11 @@ def debug():
     })
 
 
-
-
-@app.route("/api/reset", methods=["POST"])
-def reset():
-    SESSION.reset()
-    return jsonify({"ok": True, "msg": "Session cleared"})
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 # ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    print(f"\n{'='*55}")
-    print(f"  RAG Quiz System — Flask API")
-    print(f"  http://localhost:{port}")
-    print(f"{'='*55}\n")
+    print(f"\n{'='*55}\n  RAG Quiz System — Flask API\n  http://localhost:{port}\n{'='*55}\n")
     app.run(debug=True, port=port, threaded=True)

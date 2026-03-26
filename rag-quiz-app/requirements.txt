@@ -32,3 +32,35 @@ flask-cors>=4.0.0
 # ── Utilities ─────────────────────────────────────────────────────────────────
 python-dotenv>=1.0.0
 tqdm>=4.66.0
+
+# ══════════════════════════════════════════════════════════════════════════════
+# INPUT FORMAT SUPPORT
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── PDF ingestion ──────────────────────────────────────────────────────────────
+# PyMuPDF: fast text extraction per page, handles most PDFs including scanned
+# For scanned PDFs (image-based): also install tesseract binary from:
+#   https://github.com/tesseract-ocr/tesseract
+pymupdf>=1.23.0
+
+# ── Audio / Video transcription ───────────────────────────────────────────────
+# Whisper: runs fully locally, free, no API key needed
+# Provides word-level timestamps used for remediation timestamp feature
+# Models: tiny (~75MB), base (~145MB), small (~465MB), medium (~1.5GB)
+# Recommended: base (good accuracy, fast on CPU)
+# Note: also requires ffmpeg binary on your system PATH:
+#   Windows: https://ffmpeg.org/download.html  (add to PATH after install)
+#   Mac:     brew install ffmpeg
+#   Linux:   sudo apt install ffmpeg
+openai-whisper>=20231117
+
+# ── Video file processing ──────────────────────────────────────────────────────
+# Extracts audio track from uploaded video files before passing to Whisper
+ffmpeg-python>=0.2.0
+
+# ── YouTube URL ingestion ──────────────────────────────────────────────────────
+# yt-dlp: actively maintained YouTube downloader (more reliable than pytube)
+# Used to: download audio-only stream OR grab auto-generated captions directly
+# Captions path: faster (no Whisper needed if captions exist)
+# Audio path:    yt-dlp audio -> Whisper -> transcript + timestamps
+yt-dlp>=2024.1.0

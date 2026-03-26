@@ -186,7 +186,6 @@ class IndexedConcept:
     canonical_name: str
     explanation: str
     example: Optional[str]
-    bloom_level: str
     difficulty: float
     source_chunk_ids: List[int]
     segment_id: int
@@ -252,7 +251,6 @@ class VectorStore:
         self,
         query: str,
         top_k: int = 5,
-        bloom_filter: Optional[List[str]] = None,
         difficulty_range: Optional[Tuple[float, float]] = None,
         segment_filter: Optional[int] = None,
     ) -> List[Tuple[float, IndexedConcept]]:
@@ -261,8 +259,8 @@ class VectorStore:
         Returns [(similarity_score, IndexedConcept)] sorted descending.
         """
         if self.backend == 'chromadb':
-            return self._search_chroma(query, top_k, bloom_filter, difficulty_range, segment_filter)
-        return self._search_numpy(query, top_k, bloom_filter, difficulty_range, segment_filter)
+            return self._search_chroma(query, top_k, difficulty_range, segment_filter)
+        return self._search_numpy(query, top_k, difficulty_range, segment_filter)
 
     def get_by_id(self, concept_id: str) -> Optional[IndexedConcept]:
         if self.backend == 'chromadb':
@@ -312,9 +310,9 @@ class VectorStore:
             documents=texts,
         )
 
-    def _search_chroma(self, query, top_k, bloom_filter, difficulty_range, segment_filter):
+    def _search_chroma(self, query, top_k, difficulty_range, segment_filter):
         q_vec = self.encoder.encode(query)
-        where = self._chroma_where(bloom_filter, difficulty_range, segment_filter)
+        where = self._chroma_where(difficulty_range, segment_filter)
         n = min(top_k, max(self._collection.count(), 1))
         kwargs = dict(
             query_embeddings=[q_vec.tolist()],
@@ -336,11 +334,8 @@ class VectorStore:
             results.append((1.0 - float(dist), self._from_chroma(meta, cid)))
         return sorted(results, key=lambda x: -x[0])
 
-    def _chroma_where(self, bloom_filter, difficulty_range, segment_filter):
+    def _chroma_where(self, difficulty_range, segment_filter):
         conds = []
-        if bloom_filter:
-            conds.append({"bloom_level": {"$in": bloom_filter}} if len(bloom_filter) > 1
-                         else {"bloom_level": {"$eq": bloom_filter[0]}})
         if difficulty_range:
             conds += [{"difficulty": {"$gte": difficulty_range[0]}},
                       {"difficulty": {"$lte": difficulty_range[1]}}]
@@ -355,7 +350,6 @@ class VectorStore:
             "canonical_name": c.canonical_name,
             "explanation":    c.explanation[:500],
             "example":        c.example or "",
-            "bloom_level":    c.bloom_level,
             "difficulty":     float(c.difficulty),
             "source_chunk_ids": json.dumps(c.source_chunk_ids),
             "segment_id":     int(c.segment_id),
@@ -368,7 +362,6 @@ class VectorStore:
             canonical_name=meta["canonical_name"],
             explanation=meta["explanation"],
             example=meta.get("example") or None,
-            bloom_level=meta["bloom_level"],
             difficulty=float(meta["difficulty"]),
             source_chunk_ids=json.loads(meta.get("source_chunk_ids", "[]")),
             segment_id=int(meta.get("segment_id", 0)),
@@ -388,22 +381,19 @@ class VectorStore:
                 canonical_name=concept.canonical_name,
                 explanation=concept.explanation,
                 example=concept.example,
-                bloom_level=concept.bloom_level,
                 difficulty=concept.difficulty,
                 source_chunk_ids=concept.source_chunk_ids,
                 segment_id=concept.segment_id,
                 keywords=concept.keywords,
             ))
 
-    def _search_numpy(self, query, top_k, bloom_filter, difficulty_range, segment_filter):
+    def _search_numpy(self, query, top_k, difficulty_range, segment_filter):
         if not self._vectors:
             return []
         q_vec = self.encoder.encode(query)
         sims = np.stack(self._vectors) @ q_vec
         results = []
         for sim, meta in zip(sims, self._metadata):
-            if bloom_filter and meta.bloom_level not in bloom_filter:
-                continue
             if difficulty_range and not (difficulty_range[0] <= meta.difficulty <= difficulty_range[1]):
                 continue
             if segment_filter is not None and meta.segment_id != segment_filter:
@@ -447,42 +437,14 @@ if __name__ == '__main__':
     from concept_extractor import ConceptExtractor
 
     sample = """
-    In computer science, data structures are fundamental concepts that are crucial for organizing and storing data efficiently. Among the various data structures, stacks and queues are two of the most basic yet essential structures used in programming and algorithm design. Despite their simplicity, they form the backbone of many complex systems and applications. This article provides the differences between stack and queue data structures, exploring their characteristics, operations, and use cases.
-
-Stacks
-A stack is a linear data structure that follows the Last In, First Out (LIFO) principle. This means that the last element added to the stack is the first one to be removed. It can be visualized as a pile of plates where you can only add or remove the top plate.
-
-Operations on Stack:
-The primary operations associated with a stack are:
-
-Push: Adds an element to the top of the stack.
-Pop: Removes and returns the top element of the stack.
-Peek (or Top): Returns the top element of the stack without removing it.
-IsEmpty: Checks if the stack is empty.
-Size: Returns the number of elements in the stack.
-Use Cases of Stack:
-Stacks are used in various applications, including:
-
-Function Call Management: The call stack in programming languages keeps track of function calls and returns.
-Expression Evaluation: Used in parsing expressions and evaluating postfix or prefix notations.
-Backtracking: Helps in algorithms that require exploring all possibilities, such as maze solving and depth-first search.
-Queues
-A queue is a linear data structure that follows the First In, First Out (FIFO) principle. This means that the first element added to the queue is the first one to be removed. It can be visualized as a line of people waiting for a service, where the first person in line is the first to be served.
-
-Operations on Queue:
-The primary operations associated with a queue are:
-
-Enqueue: Adds an element to the end (rear) of the queue.
-Dequeue: Removes and returns the front element of the queue.
-Front (or Peek): Returns the front element of the queue without removing it.
-IsEmpty: Checks if the queue is empty.
-Size: Returns the number of elements in the queue.
-Use Cases of Queue:
-Queues are used in various applications, including:
-
-Task Scheduling: Operating systems use queues to manage tasks and processes.
-Breadth-First Search (BFS): In graph traversal algorithms, queues help in exploring nodes level by level.
-Buffering: Used in situations where data is transferred asynchronously, such as IO buffers and print spooling.
+    Newton's first law is the law of inertia.
+    Inertia is the tendency of an object to resist changes in its state of motion.
+    We define mass as the measure of an object's inertia.
+    Newton's second law states that F = ma.
+    Acceleration is defined as the rate of change of velocity.
+    Weight is defined as the gravitational force on an object. W = mg.
+    Momentum is defined as the product of mass and velocity. p = mv.
+    Conservation of momentum states total momentum in an isolated system remains constant.
     """
 
     chunks = TextProcessor().process(sample)
@@ -498,4 +460,4 @@ Buffering: Used in situations where data is transferred asynchronously, such as 
 
     print("\n--- Search: 'calculate force from mass' (Apply) ---")
     for sim, meta in store.search("calculate force from mass", top_k=3, bloom_filter=['Apply']):
-        print(f"  [{sim:.3f}] {meta.canonical_name} ({meta.bloom_level})")
+        print(f"  [{sim:.3f}] {meta.canonical_name} (diff={meta.difficulty})")

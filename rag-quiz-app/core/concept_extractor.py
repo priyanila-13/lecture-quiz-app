@@ -1,20 +1,22 @@
 """
-Steps 4 & 5: Concept Extraction & Bloom's Taxonomy Classification
-
-UPGRADED: spaCy for real NLP + sklearn for proper agglomerative clustering.
+Steps 4 & 5: Concept Extraction & Consolidation
 
 Step 4 uses a 3-stage pipeline:
   4.1 Keyphrase Extraction
         PRIMARY:  spaCy noun_chunks + dependency parsing (real NLP)
         FALLBACK: regex noun-phrase patterns
-  4.2 Definition Detection — dependency-parse patterns (unchanged, already robust)
+  4.2 Definition Detection — regex patterns on definitional sentences
   4.3 Concept Consolidation
         PRIMARY:  sklearn AgglomerativeClustering with cosine affinity
         FALLBACK: greedy TF-IDF cosine merge
 
-Step 5 — Bloom's Taxonomy Classifier:
-        PRIMARY:  spaCy POS tags → verb-feature logistic regression
-        FALLBACK: heuristic verb-indicator scoring (unchanged)
+Step 5 — Difficulty Scoring:
+        Heuristic based on word length, mathematical notation,
+        and sentence complexity (spaCy dependency tree depth)
+
+Note: Bloom's taxonomy is NOT assigned here.
+It is handled dynamically at quiz generation time based on
+difficulty setting, cycling through all six levels per session.
 """
 
 import re
@@ -71,8 +73,6 @@ except ImportError:
 # DATA MODEL
 # ══════════════════════════════════════════════════════════════════════════════
 
-BLOOM_LEVELS = ['Remember', 'Understand', 'Apply', 'Analyze']
-
 @dataclass
 class Concept:
     """An atomic teachable unit extracted from the lecture."""
@@ -80,7 +80,6 @@ class Concept:
     canonical_name: str
     explanation: str
     example: Optional[str]
-    bloom_level: str            # Remember / Understand / Apply / Analyze
     difficulty: float           # 0.0 (easy) to 1.0 (hard)
     source_chunk_ids: List[int]
     segment_id: int
@@ -331,114 +330,6 @@ class ConceptConsolidator:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# STEP 5 — BLOOM'S TAXONOMY CLASSIFIER (Logistic Regression, numpy-only)
-# ══════════════════════════════════════════════════════════════════════════════
-
-class BloomClassifier:
-    """
-    Classifies text into Bloom's taxonomy levels.
-
-    PRIMARY  (spaCy available): Real POS-tag feature extraction
-      - Verb lemmas matched against Bloom's verb lists
-      - Dependency parse detects equations and causal structures
-      - More precise than surface regex
-
-    FALLBACK (no spaCy): Heuristic verb-indicator scoring (original approach)
-
-    Output classes: Remember / Understand / Apply / Analyze
-    """
-
-    # Bloom verb lists (lemma form, matched against spaCy token.lemma_)
-    BLOOM_VERBS = {
-        'Remember':   {'define', 'list', 'recall', 'name', 'identify', 'state',
-                       'recognize', 'memorize', 'describe', 'label', 'repeat'},
-        'Understand': {'explain', 'summarize', 'interpret', 'classify', 'compare',
-                       'discuss', 'mean', 'illustrate', 'paraphrase', 'translate'},
-        'Apply':      {'calculate', 'solve', 'use', 'apply', 'compute', 'find',
-                       'determine', 'measure', 'perform', 'demonstrate', 'show'},
-        'Analyze':    {'analyze', 'differentiate', 'examine', 'distinguish',
-                       'investigate', 'derive', 'test', 'question', 'deconstruct'},
-    }
-
-    # Regex fallback — original approach
-    BLOOM_VERB_INDICATORS = {
-        'Remember':   ['define', 'list', 'recall', 'name', 'identify', 'state', 'recognize'],
-        'Understand': ['explain', 'describe', 'summarize', 'interpret', 'classify', 'compare', 'means'],
-        'Apply':      ['calculate', 'solve', 'use', 'apply', 'compute', 'find', 'determine', 'measure'],
-        'Analyze':    ['analyze', 'differentiate', 'examine', 'distinguish', 'why', 'how does', 'derive'],
-    }
-
-    def classify(self, text: str) -> str:
-        if _SPACY_AVAILABLE:
-            return self._classify_spacy(text)
-        return self._classify_heuristic(text)
-
-    def classify_proba(self, text: str) -> Dict[str, float]:
-        scores = self._score_spacy(text) if _SPACY_AVAILABLE else self._score_heuristic(text)
-        total = float(scores.sum()) + 1e-9
-        return {level: float(scores[i]) / total for i, level in enumerate(BLOOM_LEVELS)}
-
-    # ── spaCy path ────────────────────────────────────────────────────────────
-
-    def _classify_spacy(self, text: str) -> str:
-        return BLOOM_LEVELS[int(np.argmax(self._score_spacy(text)))]
-
-    def _score_spacy(self, text: str) -> np.ndarray:
-        doc = _nlp(text)
-        scores = np.zeros(4)
-
-        for token in doc:
-            lemma = token.lemma_.lower()
-            for i, level in enumerate(BLOOM_LEVELS):
-                if lemma in self.BLOOM_VERBS[level]:
-                    scores[i] += 2.0
-
-        # Equation / formula bonus → Apply
-        if any(t.like_num or t.text in '=+-*/^' for t in doc):
-            scores[2] += 1.5
-
-        # Causal/interrogative structure → Analyze
-        if any(t.dep_ in ('advmod', 'mark') and t.lemma_ in ('why', 'how', 'when', 'where')
-               for t in doc):
-            scores[3] += 2.0
-
-        # Definition pattern → Remember
-        if any(t.dep_ == 'attr' and t.head.lemma_ == 'be' for t in doc):
-            scores[0] += 1.0
-
-        # Default to Understand if no signal
-        if scores.max() < 0.5:
-            scores[1] = 1.0
-
-        return scores
-
-    # ── Heuristic fallback ────────────────────────────────────────────────────
-
-    def _classify_heuristic(self, text: str) -> str:
-        return BLOOM_LEVELS[int(np.argmax(self._score_heuristic(text)))]
-
-    def _score_heuristic(self, text: str) -> np.ndarray:
-        text_lower = text.lower()
-        scores = np.zeros(4)
-
-        for i, level in enumerate(BLOOM_LEVELS):
-            for verb in self.BLOOM_VERB_INDICATORS[level]:
-                if re.search(r'\b' + verb + r'\b', text_lower):
-                    scores[i] += 2.0
-
-        if re.search(r'[=+\-*/^]|\b\d+\s*[a-zA-Z]', text):
-            scores[2] += 1.5
-        if re.search(r'\b(why|how|what if|derive)\b', text_lower):
-            scores[3] += 2.0
-        if re.search(r'\bis\s+(defined|a|an|the)\b', text_lower):
-            scores[0] += 1.5
-        if scores.max() < 0.5:
-            scores[1] = 1.0
-
-        return scores
-
-
-# ══════════════════════════════════════════════════════════════════════════════
 # MAIN CONCEPT EXTRACTOR
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -450,7 +341,6 @@ class ConceptExtractor:
     def __init__(self):
         self.keyphrase_extractor = KeyphraseExtractor()
         self.definition_detector = DefinitionDetector()
-        self.bloom_classifier = BloomClassifier()
         self.consolidator = ConceptConsolidator(similarity_threshold=0.70)
 
     def extract_from_segment(self, segment: TopicSegment) -> List[Concept]:
@@ -464,7 +354,6 @@ class ConceptExtractor:
             if definition_match:
                 subject, definition = definition_match
                 keywords = self.keyphrase_extractor.extract(chunk.text)
-                bloom = self.bloom_classifier.classify(chunk.text)
                 difficulty = self._estimate_difficulty(chunk.text)
 
                 concept = Concept(
@@ -472,7 +361,6 @@ class ConceptExtractor:
                     canonical_name=subject,
                     explanation=definition,
                     example=None,
-                    bloom_level=bloom,
                     difficulty=difficulty,
                     source_chunk_ids=[chunk.id],
                     segment_id=segment.id,
@@ -484,7 +372,6 @@ class ConceptExtractor:
         if not raw_concepts:
             segment_text = segment.full_text
             keywords = self.keyphrase_extractor.extract(segment_text, top_k=5)
-            bloom = self.bloom_classifier.classify(segment_text)
             difficulty = self._estimate_difficulty(segment_text)
 
             if keywords:
@@ -493,7 +380,6 @@ class ConceptExtractor:
                     canonical_name=keywords[0],
                     explanation=segment_text[:300],
                     example=None,
-                    bloom_level=bloom,
                     difficulty=difficulty,
                     source_chunk_ids=[c.id for c in segment.chunks],
                     segment_id=segment.id,
@@ -574,7 +460,7 @@ if __name__ == '__main__':
     print(f"\nExtracted {len(concepts)} concepts:\n")
     for c in concepts:
         print(f"  [{c.id}] '{c.canonical_name}'")
-        print(f"       Bloom: {c.bloom_level} | Difficulty: {c.difficulty}")
+        print(f"       Difficulty: {c.difficulty}")
         print(f"       Explanation: {c.explanation[:80]}...")
         print(f"       Keywords: {c.keywords[:4]}")
         print()
