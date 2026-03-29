@@ -58,18 +58,24 @@ from flask_cors import CORS
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'core'))
 
-from text_processor import TextProcessor
-from topic_segmenter import TopicSegmenter
-from concept_extractor import ConceptExtractor
-from vector_store import VectorStore
-from quiz_generator import QuizGenerator, QuizConfig, QuizQuestion, ConceptSequencer
-from evaluator import AnswerEvaluator, SocraticSaboteur, AttemptTracker
-from personalization import HierarchicalRAG, BayesianKnowledgeTracer
+from core.text_processor import TextProcessor
+from core.topic_segmenter import TopicSegmenter
+from core.concept_extractor import ConceptExtractor
+from core.vector_store import VectorStore
+from core.quiz_generator import QuizGenerator, QuizConfig, QuizQuestion, ConceptSequencer
+from core.evaluator import AnswerEvaluator, SocraticSaboteur, AttemptTracker
+from core.personalization import HierarchicalRAG, BayesianKnowledgeTracer
+from core.input_processor import process_input, check_availability
 
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-SOCRATIC_MAX_TURNS = 3   # reveal after this many failed attempts
+SOCRATIC_MAX_TURNS = 4
+
+# ── Dynamic difficulty settings ───────────────────────────────────────────────
+ESCALATE_AFTER   = 3   # consecutive correct  → bump difficulty up
+DEESCALATE_AFTER = 2   # consecutive wrong    → drop difficulty down
+DIFFICULTY_ORDER = ["easy", "medium", "hard"]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -81,26 +87,87 @@ class Session:
         self.reset()
 
     def reset(self):
-        self.lecture_text   = None
-        self.segments       = []
-        self.concepts       = []
-        self.store          = None
-        self.quiz_generator = None
-        self.evaluator      = None
-        self.saboteur       = SocraticSaboteur()
-        self.tracker        = AttemptTracker()
-        self.rag            = None
-        self.bkt            = BayesianKnowledgeTracer()
+        self.lecture_text    = None
+        self.source_type     = "text"
+        self.source_url      = None
+        self.processed_input = None          # ProcessedInput object
+        self.segments        = []
+        self.concepts        = []
+        self.store           = None
+        self.quiz_generator  = None
+        self.evaluator       = None
+        self.saboteur        = SocraticSaboteur()
+        self.tracker         = AttemptTracker()
+        self.rag             = None
+        self.bkt             = BayesianKnowledgeTracer()
 
         # Infinite quiz state
-        self.quiz_config        = None      # QuizConfig
-        self.question_number    = 0         # 0-indexed, drives Bloom cycling
-        self.question_map       = {}        # id → QuizQuestion
-        self.socratic_sessions  = {}        # question_id → SocraticSession
-        self.loaded             = False
+        self.quiz_config       = None
+        self.question_number   = 0
+        self.question_map      = {}
+        self.socratic_sessions = {}
+        self.loaded            = False
+
+        # Dynamic difficulty state
+        self.base_difficulty   = "easy"   # what user originally chose
+        self.streak_correct    = 0        # consecutive correct answers
+        self.streak_wrong      = 0        # consecutive wrong answers
+        self.difficulty_history = []      # list of difficulty changes
+
+    def update_difficulty(self, is_correct: bool) -> dict:
+        """
+        Update streak counters and escalate/de-escalate difficulty.
+        Returns dict describing any difficulty change.
+        """
+        if is_correct:
+            self.streak_correct += 1
+            self.streak_wrong    = 0
+        else:
+            self.streak_wrong   += 1
+            self.streak_correct  = 0
+
+        current = self.quiz_config.difficulty
+        new_difficulty = current
+        change_reason  = None
+
+        if self.streak_correct >= ESCALATE_AFTER:
+            idx = DIFFICULTY_ORDER.index(current)
+            if idx < len(DIFFICULTY_ORDER) - 1:
+                new_difficulty = DIFFICULTY_ORDER[idx + 1]
+                change_reason  = f"escalated after {ESCALATE_AFTER} correct answers"
+                self.streak_correct = 0
+
+        elif self.streak_wrong >= DEESCALATE_AFTER:
+            idx = DIFFICULTY_ORDER.index(current)
+            if idx > 0:
+                new_difficulty = DIFFICULTY_ORDER[idx - 1]
+                change_reason  = f"de-escalated after {DEESCALATE_AFTER} wrong answers"
+                self.streak_wrong = 0
+
+        if new_difficulty != current:
+            self.quiz_config.difficulty = new_difficulty
+            # Reset Bloom cycle position when difficulty changes
+            self.question_number = 0
+            event = {
+                "changed":   True,
+                "from":      current,
+                "to":        new_difficulty,
+                "reason":    change_reason,
+                "direction": "up" if DIFFICULTY_ORDER.index(new_difficulty) > DIFFICULTY_ORDER.index(current) else "down",
+            }
+            self.difficulty_history.append(event)
+            print(f"[DynDiff] {change_reason}: {current} → {new_difficulty}")
+            return event
+
+        return {
+            "changed":        False,
+            "current":        current,
+            "streak_correct": self.streak_correct,
+            "streak_wrong":   self.streak_wrong,
+        }
 
 
-SESSION = Session()
+SESSION        = Session()
 TEXT_PROCESSOR = TextProcessor()
 SEGMENTER      = TopicSegmenter(window_size=2, sensitivity=0.9)
 EXTRACTOR      = ConceptExtractor()
@@ -121,23 +188,109 @@ def question_to_dict(q: QuizQuestion) -> dict:
         "concept_id":   q.concept_id,
         "concept_name": q.concept_name,
         "generated_by": q.generated_by,
-        # correct answer withheld until submitted
     }
 
 def err(msg, code=400):
     return jsonify({"error": msg}), code
 
 def get_bkt_masteries() -> dict:
-    """Return {concept_id: p_mastery} for BKT-driven recycling."""
     masteries = {}
     for c in SESSION.concepts:
         state = SESSION.bkt.get_mastery(c.id)
         masteries[c.id] = state.P_mastery if state else 0.0
     return masteries
 
+def _format_timestamp(seconds: float) -> str:
+    seconds = int(seconds)
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m}:{s:02d}"
+
+def _run_pipeline(processed_input, send):
+    """
+    Core ML pipeline — shared by all input format endpoints.
+    processed_input: ProcessedInput object from input_processor
+    send: SSE event sender function
+    """
+    SESSION.reset()
+    SESSION.lecture_text    = processed_input.text
+    SESSION.source_type     = processed_input.source_type
+    SESSION.source_url      = processed_input.source_url
+    SESSION.processed_input = processed_input
+
+    yield send("step", {"step": 1, "msg": "Cleaning and tokenising text..."})
+    if processed_input.segments:
+        chunks = TEXT_PROCESSOR.process_with_timestamps(
+            processed_input.text,
+            processed_input.segments,
+            source_type = processed_input.source_type,
+            source_url  = processed_input.source_url,
+        )
+    else:
+        chunks = TEXT_PROCESSOR.process(processed_input.text)
+    yield send("step", {"step": 1, "msg": f"✓ {len(chunks)} sentences extracted", "done": True})
+
+    yield send("step", {"step": 2, "msg": "Segmenting into topic blocks (TextTiling)..."})
+    segments = SEGMENTER.segment(chunks)
+    SESSION.segments = segments
+    yield send("step", {"step": 2, "msg": f"✓ {len(segments)} segments: {', '.join(s.title for s in segments)}", "done": True})
+
+    yield send("step", {"step": 3, "msg": "Extracting concepts and definitions..."})
+    concepts = EXTRACTOR.extract_all(segments)
+    SESSION.concepts = concepts
+    yield send("step", {"step": 3, "msg": f"✓ {len(concepts)} concepts: {', '.join(c.canonical_name for c in concepts)}", "done": True})
+
+    if not concepts:
+        yield send("error", {"msg": "No concepts found. Please provide more detailed content."})
+        return
+
+    yield send("step", {"step": 4, "msg": "Building semantic vector index (ChromaDB HNSW)..."})
+    store = VectorStore()
+    store.build(concepts)
+    SESSION.store = store
+    yield send("step", {"step": 4, "msg": f"✓ {store.encoder.n_components}-dim embeddings, {store.backend} backend", "done": True})
+
+    yield send("step", {"step": 5, "msg": "Initialising quiz engine, evaluator, Socratic FSM, BKT..."})
+    SESSION.quiz_generator = QuizGenerator(store)
+    SESSION.evaluator      = AnswerEvaluator(store)
+    SESSION.rag            = HierarchicalRAG(store)
+    for concept in concepts:
+        SESSION.bkt.initialize_concept(concept.id, concept.canonical_name)
+    SESSION.loaded = True
+    yield send("step", {"step": 5, "msg": "✓ All systems ready", "done": True})
+
+    # Count concepts with timestamps
+    ts_count = sum(1 for c in concepts if c.timestamp_start is not None)
+
+    yield send("ready", {
+        "title":          processed_input.title,
+        "num_concepts":   len(concepts),
+        "num_segments":   len(segments),
+        "source_type":    processed_input.source_type,
+        "has_timestamps": ts_count > 0,
+        "ts_count":       ts_count,
+        "duration":       processed_input.duration,
+        "concepts": [
+            {"id": c.id, "name": c.canonical_name, "difficulty": c.difficulty,
+             "timestamp": _format_timestamp(c.timestamp_start) if c.timestamp_start else None}
+            for c in concepts
+        ],
+        "embeddings": f"{store.encoder.n_components}-dim ({store.backend})",
+    })
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POST /api/process — SSE streaming pipeline
+# GET /api/input/formats — which formats are available
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/input/formats", methods=["GET"])
+def input_formats():
+    return jsonify(check_availability())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/process — plain text (SSE stream)
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/process", methods=["POST"])
@@ -149,65 +302,141 @@ def process_lecture():
     if len(text.split()) < 30:
         return err("Text too short — need at least 30 words")
 
+    from input_processor import ProcessedInput as PI
+    pi = PI(text=text, source_type="text")
+
     def generate():
         def send(event, payload):
             return f"data: {json.dumps({'event': event, **payload})}\n\n"
+        yield from _run_pipeline(pi, send)
 
-        SESSION.reset()
-        SESSION.lecture_text = text
-
-        yield send("step", {"step": 1, "msg": "Cleaning and tokenising text..."})
-        chunks = TEXT_PROCESSOR.process(text)
-        yield send("step", {"step": 1, "msg": f"✓ {len(chunks)} sentences extracted", "done": True})
-
-        yield send("step", {"step": 2, "msg": "Segmenting into topic blocks (TextTiling)..."})
-        segments = SEGMENTER.segment(chunks)
-        SESSION.segments = segments
-        yield send("step", {"step": 2, "msg": f"✓ {len(segments)} topic segments: {', '.join(s.title for s in segments)}", "done": True})
-
-        yield send("step", {"step": 3, "msg": "Extracting concepts and definitions..."})
-        concepts = EXTRACTOR.extract_all(segments)
-        SESSION.concepts = concepts
-        yield send("step", {"step": 3, "msg": f"✓ {len(concepts)} concepts: {', '.join(c.canonical_name for c in concepts)}", "done": True})
-
-        if not concepts:
-            yield send("error", {"msg": "No concepts found. Please provide more detailed content."})
-            return
-
-        yield send("step", {"step": 4, "msg": "Building semantic vector index..."})
-        store = VectorStore()
-        store.build(concepts)
-        SESSION.store = store
-        yield send("step", {"step": 4, "msg": f"✓ Vector index ready ({store.encoder.n_components}-dim, {store.backend})", "done": True})
-
-        yield send("step", {"step": 5, "msg": "Initialising quiz engine, evaluator, Socratic FSM, BKT..."})
-        SESSION.quiz_generator = QuizGenerator(store)
-        SESSION.evaluator      = AnswerEvaluator(store)
-        SESSION.rag            = HierarchicalRAG(store)
-        for concept in concepts:
-            SESSION.bkt.initialize_concept(concept.id, concept.canonical_name)
-        SESSION.loaded = True
-        yield send("step", {"step": 5, "msg": "✓ All systems ready", "done": True})
-
-        yield send("ready", {
-            "num_concepts": len(concepts),
-            "num_segments": len(segments),
-            "concepts": [
-                {"id": c.id, "name": c.canonical_name, "difficulty": c.difficulty}
-                for c in concepts
-            ],
-            "embeddings": f"{store.encoder.n_components}-dim ({store.backend})",
-        })
-
-    return Response(
-        stream_with_context(generate()),
-        mimetype="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return Response(stream_with_context(generate()),
+                    mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POST /api/quiz/start — initialise an infinite quiz session
+# POST /api/process/pdf — PDF file upload (SSE stream)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/process/pdf", methods=["POST"])
+def process_pdf_upload():
+    if "file" not in request.files:
+        return err("No file uploaded. Send as multipart/form-data with field 'file'")
+
+    f = request.files["file"]
+    if not f.filename.lower().endswith(".pdf"):
+        return err("File must be a PDF")
+
+    file_bytes = f.read()
+
+    def generate():
+        def send(event, payload):
+            return f"data: {json.dumps({'event': event, **payload})}\n\n"
+        yield send("step", {"step": 0, "msg": f"Reading PDF: {f.filename}..."})
+        try:
+            from input_processor import process_pdf
+            pi = process_pdf(file_bytes)
+            yield send("step", {"step": 0, "msg": f"✓ Extracted {pi.pages} pages", "done": True})
+            yield from _run_pipeline(pi, send)
+        except Exception as e:
+            yield send("error", {"msg": str(e)})
+
+    return Response(stream_with_context(generate()),
+                    mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/process/audio — audio file upload (SSE stream)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/process/audio", methods=["POST"])
+def process_audio_upload():
+    if "file" not in request.files:
+        return err("No file uploaded")
+
+    f = request.files["file"]
+    file_bytes = f.read()
+
+    def generate():
+        def send(event, payload):
+            return f"data: {json.dumps({'event': event, **payload})}\n\n"
+        yield send("step", {"step": 0, "msg": f"Transcribing audio: {f.filename} (this may take a minute)..."})
+        try:
+            from input_processor import process_audio
+            pi = process_audio(file_bytes, f.filename)
+            yield send("step", {"step": 0, "msg": f"✓ Transcribed {len(pi.segments)} segments", "done": True})
+            yield from _run_pipeline(pi, send)
+        except Exception as e:
+            yield send("error", {"msg": str(e)})
+
+    return Response(stream_with_context(generate()),
+                    mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/process/video — video file upload (SSE stream)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/process/video", methods=["POST"])
+def process_video_upload():
+    if "file" not in request.files:
+        return err("No file uploaded")
+
+    f = request.files["file"]
+    file_bytes = f.read()
+
+    def generate():
+        def send(event, payload):
+            return f"data: {json.dumps({'event': event, **payload})}\n\n"
+        yield send("step", {"step": 0, "msg": f"Extracting audio from video: {f.filename}..."})
+        try:
+            from core.input_processor import process_video
+            pi = process_video(file_bytes, f.filename)
+            yield send("step", {"step": 0, "msg": f"✓ Transcribed {len(pi.segments)} segments", "done": True})
+            yield from _run_pipeline(pi, send)
+        except Exception as e:
+            yield send("error", {"msg": str(e)})
+
+    return Response(stream_with_context(generate()),
+                    mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/process/youtube — YouTube URL (SSE stream)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/process/youtube", methods=["POST"])
+def process_youtube_url():
+    data = request.get_json(force=True)
+    url  = (data.get("url") or "").strip()
+    if not url:
+        return err("url is required")
+    if "youtube.com" not in url and "youtu.be" not in url:
+        return err("Not a valid YouTube URL")
+
+    def generate():
+        def send(event, payload):
+            return f"data: {json.dumps({'event': event, **payload})}\n\n"
+        yield send("step", {"step": 0, "msg": f"Fetching YouTube video: {url}..."})
+        try:
+            from core.input_processor import process_youtube
+            pi = process_youtube(url)
+            yield send("step", {"step": 0, "msg": f"✓ Ingested: {pi.title}", "done": True})
+            yield from _run_pipeline(pi, send)
+        except Exception as e:
+            yield send("error", {"msg": str(e)})
+
+    return Response(stream_with_context(generate()),
+                    mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /api/quiz/start
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/quiz/start", methods=["POST"])
@@ -222,19 +451,25 @@ def quiz_start():
     if difficulty not in ("easy", "medium", "hard"):
         difficulty = "easy"
 
-    SESSION.quiz_config     = QuizConfig(difficulty=difficulty, topic_focus=topic_focus)
-    SESSION.question_number = 0
-    SESSION.question_map    = {}
-    SESSION.socratic_sessions = {}
-
-    # Reset sequencer for a fresh run
+    SESSION.quiz_config        = QuizConfig(difficulty=difficulty, topic_focus=topic_focus)
+    SESSION.base_difficulty    = difficulty
+    SESSION.question_number    = 0
+    SESSION.question_map       = {}
+    SESSION.socratic_sessions  = {}
+    SESSION.streak_correct     = 0
+    SESSION.streak_wrong       = 0
+    SESSION.difficulty_history = []
     SESSION.quiz_generator.sequencer = ConceptSequencer(SESSION.store.all_concepts())
 
-    return jsonify({"ok": True, "difficulty": difficulty, "topic_focus": topic_focus})
+    return jsonify({
+        "ok":         True,
+        "difficulty": difficulty,
+        "topic_focus": topic_focus,
+    })
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# GET /api/quiz/next — fetch the next question in the infinite quiz
+# GET /api/quiz/next
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/quiz/next", methods=["GET"])
@@ -245,7 +480,6 @@ def quiz_next():
         return err("Quiz not started. Call /api/quiz/start first.")
 
     bkt_masteries = get_bkt_masteries()
-
     q = SESSION.quiz_generator.next_question(
         config          = SESSION.quiz_config,
         question_number = SESSION.question_number,
@@ -258,14 +492,20 @@ def quiz_next():
     SESSION.question_map[q.id] = q
     SESSION.question_number   += 1
 
-    tag = "🤖 Claude" if q.generated_by == "claude" else "📋 template"
-    print(f"[Quiz Q{SESSION.question_number}] [{tag}] [{q.bloom_level}] [{q.question_type}] {q.question_text[:60]}...")
+    tag = "🤖 Groq" if q.generated_by == "groq" else "📋 template"
+    print(f"[Quiz Q{SESSION.question_number}] [{tag}] [{q.bloom_level}] [{q.question_type}] "
+          f"[diff={SESSION.quiz_config.difficulty}] {q.question_text[:55]}...")
 
-    return jsonify(question_to_dict(q))
+    return jsonify({
+        **question_to_dict(q),
+        "current_difficulty": SESSION.quiz_config.difficulty,
+        "streak_correct":     SESSION.streak_correct,
+        "streak_wrong":       SESSION.streak_wrong,
+    })
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POST /api/quiz/answer — evaluate answer + update BKT
+# POST /api/quiz/answer — evaluate + BKT + dynamic difficulty
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/quiz/answer", methods=["POST"])
@@ -290,6 +530,9 @@ def submit_answer():
     SESSION.bkt.update(question.concept_id, evaluation.is_correct)
     mastery = SESSION.bkt.get_mastery(question.concept_id)
 
+    # ── Dynamic difficulty update ─────────────────────────────────────────────
+    diff_change = SESSION.update_difficulty(evaluation.is_correct)
+
     return jsonify({
         "is_correct":         evaluation.is_correct,
         "error_type":         evaluation.error_type.value,
@@ -307,6 +550,7 @@ def submit_answer():
             "label":        mastery.mastery_label if mastery else "Unknown",
             "attempts":     mastery.attempts if mastery else 0,
         },
+        "difficulty": diff_change,
     })
 
 
@@ -362,45 +606,53 @@ def socratic_respond():
     question    = SESSION.question_map.get(q_id)
     soc_session = SESSION.socratic_sessions.get(q_id)
 
-    if not question:
-        return err(f"Unknown question id: {q_id}", 404)
-    if not soc_session:
-        return err("No active Socratic session. Call /api/socratic/start first.")
-    if not response:
-        return err("response is required")
+    if not question or not soc_session:
+        return err("Session or Question not found", 404)
 
     evaluation = SESSION.evaluator.evaluate(question, response, 0)
 
-    # Correct — resolve immediately
+    # 1. Correct Answer — Success
     if evaluation.is_correct:
         SESSION.bkt.update(question.concept_id, True)
         return jsonify({
             "resolved":  True,
-            "prompt":    f"That's correct! {question.explanation}",
+            "prompt":    f"✓ Correct! {question.explanation}",
             "reveal":    True,
             "complete":  True,
-            "state":     "RESOLVED",
-            "state_num": -1,
+            "state":     "RESOLVED"
         })
 
+    # 2. Get the next AI Socratic turn
     turn, updated = SESSION.saboteur.next_turn(soc_session, question, response, evaluation)
     SESSION.socratic_sessions[q_id] = updated
 
-    # Enforce 3-turn hard cap
+    # 3. Logic for the Final Reveal
+    # We reveal after 4 total turns (1 start + 3 responds)
     force_reveal = updated.turn_count >= SOCRATIC_MAX_TURNS
     complete     = SESSION.saboteur.is_session_complete(updated) or force_reveal
+
+    # ── THE CRITICAL FIX ─────────────────────────────────────────────────────
+    # If it's time to reveal, we MUST override the 'turn.prompt' with the answer
+    if force_reveal:
+        display_text = f"The answer is: **{question.correct_answer}**. \n\n{question.explanation}"
+        
+        # Add timestamp if it's a video/audio source
+        indexed = SESSION.store.get_by_id(question.concept_id)
+        if indexed and indexed.timestamp_start is not None:
+            ts = _format_timestamp(indexed.timestamp_start)
+            display_text += f"\n\n📍 *Review this at {ts} in the source.*"
+    else:
+        # Otherwise, just show the AI's hint/analogy
+        display_text = turn.prompt
+    # ──────────────────────────────────────────────────────────────────────────
 
     return jsonify({
         "resolved":   False,
         "state":      turn.state.name,
-        "state_num":  turn.state.value,
-        "prompt":     turn.prompt if not force_reveal else f"The answer is: {question.correct_answer}. {question.explanation}",
-        "hint_given": turn.hint_given,
-        "reveal":     turn.reveal or force_reveal,
+        "prompt":     display_text, # We send the display_text we just built
+        "reveal":     force_reveal,
         "complete":   complete,
     })
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 # GET /api/hint/<question_id> — hierarchical RAG
 # ══════════════════════════════════════════════════════════════════════════════
@@ -532,7 +784,6 @@ def debug():
             headers={
                 "Content-Type":  "application/json",
                 "Authorization": f"Bearer {api_key}",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
             },
             method="POST",
         )

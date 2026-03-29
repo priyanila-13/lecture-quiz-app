@@ -1,66 +1,46 @@
-# RAG Quiz System — Full Requirements
-# ─────────────────────────────────────────────────────────────────────────────
-# Core (always required)
+# ══════════════════════════════════════════════════════════════════════════════
+# RAG Quiz System — Updated Requirements (March 2026)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── Core & Vector Math ────────────────────────────────────────────────────────
 numpy>=1.24.0
-
-# ── ML Upgrade 1: Real semantic embeddings ────────────────────────────────────
-# Replaces: TF-IDF + Truncated SVD (128-dim)
-# With:     all-MiniLM-L6-v2 (384-dim, ~80MB, CPU-friendly)
-sentence-transformers>=2.2.2
-
-# ── ML Upgrade 2: Persistent HNSW vector index ────────────────────────────────
-# Replaces: NumPy brute-force cosine search O(n)
-# With:     ChromaDB HNSW graph O(log n), persists to disk automatically
-chromadb>=0.4.0
-
-# ── ML Upgrade 3: Real NLP pipeline ───────────────────────────────────────────
-# Replaces: Regex-based noun phrase extraction
-# With:     spaCy dependency parser + noun_chunks + POS tags
-spacy>=3.7.0
-# After installing spaCy, download the English model:
-#   python -m spacy download en_core_web_sm
-
-# ── ML Upgrade 4: Proper agglomerative clustering ─────────────────────────────
-# Replaces: Greedy pairwise cosine merge
-# With:     sklearn AgglomerativeClustering with cosine affinity + average linkage
 scikit-learn>=1.3.0
+scipy>=1.10.0
 
-# ── API / Backend ──────────────────────────────────────────────────────────────
-flask>=3.0.0
-flask-cors>=4.0.0
+# ── ML & NLP Pipeline ─────────────────────────────────────────────────────────
+# all-MiniLM-L6-v2 (384-dim) for semantic search
+sentence-transformers>=2.2.2
+# Persistence & HNSW Graph
+chromadb>=0.4.0
+# Dependency Parsing & Entity Extraction
+spacy>=3.7.0
+# Run: python -m spacy download en_core_web_sm after install
 
-# ── Utilities ─────────────────────────────────────────────────────────────────
-python-dotenv>=1.0.0
-tqdm>=4.66.0
-
-# ══════════════════════════════════════════════════════════════════════════════
-# INPUT FORMAT SUPPORT
-# ══════════════════════════════════════════════════════════════════════════════
-
-# ── PDF ingestion ──────────────────────────────────────────────────────────────
-# PyMuPDF: fast text extraction per page, handles most PDFs including scanned
-# For scanned PDFs (image-based): also install tesseract binary from:
-#   https://github.com/tesseract-ocr/tesseract
-pymupdf>=1.23.0
-
-# ── Audio / Video transcription ───────────────────────────────────────────────
-# Whisper: runs fully locally, free, no API key needed
-# Provides word-level timestamps used for remediation timestamp feature
-# Models: tiny (~75MB), base (~145MB), small (~465MB), medium (~1.5GB)
-# Recommended: base (good accuracy, fast on CPU)
-# Note: also requires ffmpeg binary on your system PATH:
-#   Windows: https://ffmpeg.org/download.html  (add to PATH after install)
-#   Mac:     brew install ffmpeg
-#   Linux:   sudo apt install ffmpeg
+# ── Audio/Video & YouTube ─────────────────────────────────────────────────────
+# Transcription (Run locally)
 openai-whisper>=20231117
-
-# ── Video file processing ──────────────────────────────────────────────────────
-# Extracts audio track from uploaded video files before passing to Whisper
+# YouTube Downloader (Required for YT URL ingestion)
+yt-dlp>=2024.1.0
+# Browser Impersonation (Fixes 403 Forbidden errors in yt-dlp)
+curl-cffi>=0.5.10
+# Video/Audio manipulation
 ffmpeg-python>=0.2.0
 
-# ── YouTube URL ingestion ──────────────────────────────────────────────────────
-# yt-dlp: actively maintained YouTube downloader (more reliable than pytube)
-# Used to: download audio-only stream OR grab auto-generated captions directly
-# Captions path: faster (no Whisper needed if captions exist)
-# Audio path:    yt-dlp audio -> Whisper -> transcript + timestamps
-yt-dlp>=2024.1.0
+# ── PDF & Document Processing ─────────────────────────────────────────────────
+# Fast PDF text extraction
+pymupdf>=1.23.0
+
+# ── API / Backend ─────────────────────────────────────────────────────────────
+flask>=3.0.0
+flask-cors>=4.0.0
+python-dotenv>=1.0.0
+
+# ── Utilities & Connectivity ──────────────────────────────────────────────────
+# Fixes SSL/Certificate issues on Windows for API calls
+certifi>=2024.2.2
+tqdm>=4.66.0
+# Required for our UUID-based filename safety logic
+uuid>=1.30
+
+#Run this in Terminal:
+#pip install curl-cffi certifi --upgrade

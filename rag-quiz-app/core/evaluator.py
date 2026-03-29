@@ -14,10 +14,15 @@ Step 10: Socratic Saboteur Mode — Finite-State Dialogue Policy
   NOT a chatbot — deterministic state machine with templated outputs
 """
 
-import re
+import os
+import json
 import uuid
+import re
+import time
 from dataclasses import dataclass, field
 from enum import Enum
+import urllib.request
+import urllib.error
 from typing import List, Optional, Dict, Tuple
 
 import numpy as np
@@ -25,6 +30,8 @@ import numpy as np
 from quiz_generator import QuizQuestion
 from vector_store import VectorStore
 
+from quiz_generator import _load_env
+_load_env()
 
 # ══════════════════════════════════════════════════════════════════════════════
 # STEP 9 — ANSWER EVALUATION & ERROR DIAGNOSIS
@@ -252,45 +259,76 @@ class SocraticSession:
     resolved: bool        # Student got it right
     turns: List[SocraticTurn] = field(default_factory=list)
 
-
 class SocraticSaboteur:
     """
-    Finite-State Dialogue Policy for guided remediation (Step 10).
-    
-    State machine:
-      S0 → probe understanding → if wrong → S1
-      S1 → give reasoning hint → if wrong → S2
-      S2 → give analogy → if wrong → S3
-      S3 → reveal answer + full explanation
-    
-    This is NOT a free chatbot — every response is deterministic and
-    tied to the concept node from the knowledge base.
+    AI-Powered Finite-State Dialogue Policy (Step 10).
+    Uses Groq (Llama 3) to generate dynamic, context-aware Socratic hints.
     """
+    MODEL = "llama-3.3-70b-versatile"
+    URL = "https://api.groq.com/openai/v1/chat/completions"
 
-    # Prompt templates for each state
-    PROMPTS = {
-        SocraticState.S0_CONCEPT_PROBE: [
-            "Let's think about this step by step. Can you tell me: what is {concept} in your own words?",
-            "Before we review, try to explain: what do you understand about {concept}?",
-            "Let's go back to basics. How would you describe {concept} to someone who's never heard of it?",
-        ],
-        SocraticState.S1_REASONING_HINT: [
-            "Here's a hint: think about {keyword}. Now, what does {concept} have to do with this?",
-            "Consider this: {explanation_partial}. Does that change your answer?",
-            "Think about what happens when {keyword} changes — how does that relate to {concept}?",
-        ],
-        SocraticState.S2_ANALOGY: [
-            "Let's use a simpler example. Imagine {analogy}. Now think about {concept} the same way.",
-            "Think of it this way: {concept} is like {analogy}. Does that help clarify your understanding?",
-        ],
-        SocraticState.S3_REVEAL: [
-            "Let me explain this clearly: {correct_answer}. Remember: {explanation}",
-        ],
-    }
+    def __init__(self):
+        self.api_key = os.environ.get("GROQ_API_KEY", "").strip()
 
+    def _call_groq_socratic(self, system_prompt: str, user_prompt: str) -> str:
+        if not self.api_key:
+            return "Check your .env for GROQ_API_KEY."
+        
+        payload = json.dumps({
+            "model": self.MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.5,
+            "max_tokens": 150,
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            self.URL, data=payload,
+            headers={
+                "Content-Type": "application/json", 
+                "Authorization": f"Bearer {self.api_key}",
+                "User-Agent": "Mozilla/5.0"
+            },
+            method="POST"
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw_json = resp.read().decode("utf-8")
+                data = json.loads(raw_json)
+                
+                def find_content(obj):
+                    """Recursively search for the 'content' key in any structure."""
+                    if isinstance(obj, dict):
+                        if "content" in obj and isinstance(obj["content"], str):
+                            return obj["content"]
+                        for v in obj.values():
+                            result = find_content(v)
+                            if result: return result
+                    elif isinstance(obj, list):
+                        for item in obj:
+                            result = find_content(item)
+                            if result: return result
+                    return None
+
+                ai_text = find_content(data)
+                
+                if ai_text:
+                    return ai_text.strip()
+                # ──────────────────────────────────────────────────────────────
+
+                print(f"[Socratic AI] Deep search failed. Data: {str(data)[:200]}")
+                return "Interesting. Let's look at the lecture text again for a hint."
+                # ──────────────────────────────────────────────────────────────
+
+        except Exception as e:
+            print(f"[Socratic AI Error] {e}")
+            return "Let's think about the definition provided in the lecture."
+   
     def start_session(self, question: QuizQuestion) -> SocraticSession:
-        """Begin a new Socratic session for a question."""
-        session = SocraticSession(
+        return SocraticSession(
             session_id=str(uuid.uuid4())[:8],
             question_id=question.id,
             concept_id=question.concept_id,
@@ -298,118 +336,86 @@ class SocraticSaboteur:
             turn_count=0,
             resolved=False,
         )
-        return session
 
-    def next_turn(
-        self,
-        session: SocraticSession,
-        question: QuizQuestion,
-        student_response: str,
-        evaluation: AnswerEvaluation,
-    ) -> Tuple[SocraticTurn, SocraticSession]:
-        """
-        Process one Socratic turn.
-        Returns (turn_to_show_student, updated_session).
-        """
-        session.turn_count += 1
-
-        # If student got it right, confirm and exit
+    def next_turn(self, session: SocraticSession, question: QuizQuestion, 
+                  student_response: str, evaluation: AnswerEvaluation) -> Tuple[SocraticTurn, SocraticSession]:
+        
         if evaluation.is_correct:
             session.resolved = True
             turn = SocraticTurn(
-                state=session.current_state,
-                prompt=(
-                    f"✓ That's right! {question.explanation} "
-                    f"You've demonstrated understanding of '{question.concept_name}'."
-                ),
-                hint_given=False,
-                reveal=True,
+                state=session.current_state, 
+                prompt=f"Exactly! {question.explanation}", 
+                hint_given=False, 
+                reveal=True
             )
             session.turns.append(turn)
             return turn, session
 
-        # Generate turn based on current state
-        turn = self._generate_turn(session.current_state, question)
+        # 2. Increment turn count AFTER checking correctness
+        session.turn_count += 1
+        
+        # 3. Determine if this turn should be a reveal based on count
+        # Turn 1: Probe, Turn 2: Hint, Turn 3: Analogy, Turn 4: Reveal
+        is_final_reveal = (session.turn_count >= 4)
+        if is_final_reveal:
+            session.current_state = SocraticState.S3_REVEAL
+
+        # AI Prompt Generation based on State
+        system_msg = (
+            "You are a Socratic Tutor. Never give the answer directly. "
+            "Use the student's wrong answer to guide them. Keep it under 2 sentences."
+        )
+        
+        state_goals = {
+            SocraticState.S0_CONCEPT_PROBE: "Ask the student to define the concept in their own words.",
+            SocraticState.S1_REASONING_HINT: "Provide a subtle hint about the underlying logic or a keyword.",
+            SocraticState.S2_ANALOGY: "Provide a creative real-world analogy to explain the concept.",
+            SocraticState.S3_REVEAL: f"Explain that the answer is {question.correct_answer} because {question.explanation}"
+        }
+
+        user_msg = (
+            f"Concept: {question.concept_name}\n"
+            f"Lecture Context: {question.source_text}\n"
+            f"Student's Wrong Answer: {student_response}\n"
+            f"Tutor Goal: {state_goals[session.current_state]}"
+        )
+
+        ai_prompt = self._call_groq_socratic(system_msg, user_msg)
+        
+        turn = SocraticTurn(
+            state=session.current_state,
+            prompt=ai_prompt,
+            hint_given=(session.current_state != SocraticState.S0_CONCEPT_PROBE),
+            reveal=is_final_reveal
+        )
+        
         session.turns.append(turn)
 
-        # Advance state
-        session.current_state = self._next_state(session.current_state)
-
+        # 4. Advance state for the NEXT turn call
+        if not is_final_reveal:
+            session.current_state = self._next_state(session.current_state)
+            
         return turn, session
 
-    def _generate_turn(self, state: SocraticState, question: QuizQuestion) -> SocraticTurn:
-        """Generate the content for a Socratic turn."""
-        import random
-
-        # Extract usable fields
-        concept = question.concept_name
-        explanation = question.source_text
-        correct_answer = question.correct_answer
-
-        # Get a keyword from source text
-        words = [w for w in re.findall(r'\b[a-zA-Z]{4,}\b', explanation)
-                 if w.lower() not in {'this', 'that', 'with', 'from', 'which', 'their'}]
-        keyword = words[0] if words else concept
-
-        # Partial explanation (first half of explanation)
-        explanation_partial = explanation[:len(explanation)//2].rsplit(' ', 1)[0]
-
-        # Simple analogy generation
-        analogy = self._make_analogy(concept, explanation)
-
-        templates = self.PROMPTS[state]
-        template = random.choice(templates)
-
-        prompt = template.format(
-            concept=concept,
-            keyword=keyword,
-            explanation_partial=explanation_partial,
-            analogy=analogy,
-            correct_answer=correct_answer,
-            explanation=explanation,
-        )
-
-        return SocraticTurn(
-            state=state,
-            prompt=prompt,
-            hint_given=(state != SocraticState.S0_CONCEPT_PROBE),
-            reveal=(state == SocraticState.S3_REVEAL),
-        )
-
-    def _next_state(self, current: SocraticState) -> SocraticState:
-        """Advance to next Socratic state."""
-        order = [
-            SocraticState.S0_CONCEPT_PROBE,
-            SocraticState.S1_REASONING_HINT,
-            SocraticState.S2_ANALOGY,
-            SocraticState.S3_REVEAL,
-        ]
-        idx = order.index(current)
-        return order[min(idx + 1, len(order) - 1)]
-
-    def _make_analogy(self, concept: str, explanation: str) -> str:
-        """Generate a simple analogy based on common physics/science patterns."""
-        analogies = {
-            r'velocity|speed': "a car's speedometer showing how fast it moves",
-            r'accelerat': "a car pressing the gas pedal — speed changes over time",
-            r'force': "a push or pull, like pushing a shopping cart",
-            r'mass': "how heavy a bag of groceries feels",
-            r'momentum': "a rolling bowling ball that's hard to stop",
-            r'energy': "a charged battery storing power",
-            r'inertia': "a heavy box that resists being pushed",
-            r'gravity': "an apple falling from a tree",
-            r'pressure': "the weight of a stack of books pressing down",
-        }
-        for pattern, analogy in analogies.items():
-            if re.search(pattern, concept + explanation, re.I):
-                return analogy
-        return f"a simple everyday example of {concept}"
-
     def is_session_complete(self, session: SocraticSession) -> bool:
-        """Returns True when the session should end."""
-        return (session.resolved or
-                session.current_state == SocraticState.S3_REVEAL or
-                len(session.turns) >= 4)
+        # Session is complete if resolved, or if we have finished the 4th turn (Reveal)
+        return session.resolved or session.turn_count >= 4
+    
+    def _next_state(self, current: SocraticState) -> SocraticState:
+        """Advance to the next logical Socratic state."""
+        order = [
+            SocraticState.S0_CONCEPT_PROBE, 
+            SocraticState.S1_REASONING_HINT, 
+            SocraticState.S2_ANALOGY, 
+            SocraticState.S3_REVEAL
+        ]
+        try:
+            idx = order.index(current)
+            # Stay at Reveal if we are already there, otherwise move forward
+            return order[min(idx + 1, len(order) - 1)]
+        except ValueError:
+            # Fallback if state is unknown
+            return SocraticState.S3_REVEAL
 
 
 # ══════════════════════════════════════════════════════════════════════════════

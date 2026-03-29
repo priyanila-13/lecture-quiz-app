@@ -1,11 +1,12 @@
 """
 Step 1 & 2: Text Input Processing & Cleaning
 Converts raw text input into clean, indexed sentences.
+Supports timestamps from audio/video transcription for Socratic remediation.
 """
 
 import re
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 
 @dataclass
@@ -16,6 +17,10 @@ class TextChunk:
     char_start: int
     char_end: int
     paragraph_idx: int
+    timestamp_start: Optional[float] = None   # seconds — from Whisper/VTT
+    timestamp_end:   Optional[float] = None   # seconds
+    source_type:     str = "text"             # "text"|"pdf"|"audio"|"video"|"youtube"
+    source_url:      Optional[str] = None     # YouTube URL if applicable
 
 
 class TextProcessor:
@@ -49,6 +54,45 @@ class TextProcessor:
         cleaned = self._clean(raw_text)
         sentences = self._split_sentences(cleaned)
         return self._index_chunks(sentences)
+
+    def process_with_timestamps(
+        self,
+        raw_text: str,
+        segments: List[dict],
+        source_type: str = "text",
+        source_url: Optional[str] = None,
+    ) -> List[TextChunk]:
+        """
+        Process text with timestamp segments from Whisper/VTT.
+        Each TextChunk gets the timestamp of its best-matching segment.
+
+        segments format: [{"start": float, "end": float, "text": str}, ...]
+        """
+        chunks = self.process(raw_text)
+
+        if not segments:
+            return chunks
+
+        # For each chunk, find the best matching segment by word overlap
+        for chunk in chunks:
+            chunk.source_type = source_type
+            chunk.source_url  = source_url
+            chunk_words = set(chunk.text.lower().split())
+            best_overlap = 0
+            best_seg     = None
+
+            for seg in segments:
+                seg_words = set(seg.get("text", "").lower().split())
+                overlap   = len(chunk_words & seg_words)
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_seg     = seg
+
+            if best_seg and best_overlap >= 2:
+                chunk.timestamp_start = best_seg.get("start")
+                chunk.timestamp_end   = best_seg.get("end")
+
+        return chunks
 
     def _clean(self, text: str) -> str:
         """Remove noise while preserving meaning."""

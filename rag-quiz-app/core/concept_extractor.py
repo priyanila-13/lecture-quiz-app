@@ -84,6 +84,10 @@ class Concept:
     source_chunk_ids: List[int]
     segment_id: int
     keywords: List[str] = field(default_factory=list)
+    timestamp_start: Optional[float] = None   # seconds — from source audio/video
+    timestamp_end:   Optional[float] = None
+    source_type: str = "text"
+    source_url: Optional[str] = None
 
     def to_index_text(self) -> str:
         """Text used for vector embedding / retrieval."""
@@ -348,46 +352,55 @@ class ConceptExtractor:
         raw_concepts = []
 
         for chunk in segment.chunks:
-            # Try definition detection first
             definition_match = self.definition_detector.detect(chunk.text)
 
             if definition_match:
                 subject, definition = definition_match
-                keywords = self.keyphrase_extractor.extract(chunk.text)
+                keywords   = self.keyphrase_extractor.extract(chunk.text)
                 difficulty = self._estimate_difficulty(chunk.text)
 
                 concept = Concept(
-                    id=str(uuid.uuid4())[:8],
-                    canonical_name=subject,
-                    explanation=definition,
-                    example=None,
-                    difficulty=difficulty,
-                    source_chunk_ids=[chunk.id],
-                    segment_id=segment.id,
-                    keywords=keywords,
+                    id               = str(uuid.uuid4())[:8],
+                    canonical_name   = subject,
+                    explanation      = definition,
+                    example          = None,
+                    difficulty       = difficulty,
+                    source_chunk_ids = [chunk.id],
+                    segment_id       = segment.id,
+                    keywords         = keywords,
+                    timestamp_start  = getattr(chunk, 'timestamp_start', None),
+                    timestamp_end    = getattr(chunk, 'timestamp_end',   None),
+                    source_type      = getattr(chunk, 'source_type',     'text'),
+                    source_url       = getattr(chunk, 'source_url',      None),
                 )
                 raw_concepts.append(concept)
 
         # If no definitions found, extract from whole segment text
         if not raw_concepts:
             segment_text = segment.full_text
-            keywords = self.keyphrase_extractor.extract(segment_text, top_k=5)
-            difficulty = self._estimate_difficulty(segment_text)
+            keywords     = self.keyphrase_extractor.extract(segment_text, top_k=5)
+            difficulty   = self._estimate_difficulty(segment_text)
+
+            # Use timestamp from first chunk in segment
+            first_chunk  = segment.chunks[0] if segment.chunks else None
 
             if keywords:
                 concept = Concept(
-                    id=str(uuid.uuid4())[:8],
-                    canonical_name=keywords[0],
-                    explanation=segment_text[:300],
-                    example=None,
-                    difficulty=difficulty,
-                    source_chunk_ids=[c.id for c in segment.chunks],
-                    segment_id=segment.id,
-                    keywords=keywords,
+                    id               = str(uuid.uuid4())[:8],
+                    canonical_name   = keywords[0],
+                    explanation      = segment_text[:300],
+                    example          = None,
+                    difficulty       = difficulty,
+                    source_chunk_ids = [c.id for c in segment.chunks],
+                    segment_id       = segment.id,
+                    keywords         = keywords,
+                    timestamp_start  = getattr(first_chunk, 'timestamp_start', None) if first_chunk else None,
+                    timestamp_end    = getattr(first_chunk, 'timestamp_end',   None) if first_chunk else None,
+                    source_type      = getattr(first_chunk, 'source_type',     'text') if first_chunk else 'text',
+                    source_url       = getattr(first_chunk, 'source_url',      None) if first_chunk else None,
                 )
                 raw_concepts.append(concept)
 
-        # Consolidate duplicates
         return self.consolidator.consolidate(raw_concepts)
 
     def extract_all(self, segments: List[TopicSegment]) -> List[Concept]:

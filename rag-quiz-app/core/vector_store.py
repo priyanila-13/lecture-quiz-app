@@ -190,6 +190,10 @@ class IndexedConcept:
     source_chunk_ids: List[int]
     segment_id: int
     keywords: List[str]
+    timestamp_start: Optional[float] = None
+    timestamp_end:   Optional[float] = None
+    source_type: str = "text"
+    source_url: Optional[str] = None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -347,25 +351,35 @@ class VectorStore:
 
     def _to_chroma(self, c: Concept) -> dict:
         return {
-            "canonical_name": c.canonical_name,
-            "explanation":    c.explanation[:500],
-            "example":        c.example or "",
-            "difficulty":     float(c.difficulty),
+            "canonical_name":   c.canonical_name,
+            "explanation":      c.explanation[:500],
+            "example":          c.example or "",
+            "difficulty":       float(c.difficulty),
             "source_chunk_ids": json.dumps(c.source_chunk_ids),
-            "segment_id":     int(c.segment_id),
-            "keywords":       json.dumps(c.keywords),
+            "segment_id":       int(c.segment_id),
+            "keywords":         json.dumps(c.keywords),
+            "timestamp_start":  float(c.timestamp_start) if c.timestamp_start is not None else -1.0,
+            "timestamp_end":    float(c.timestamp_end)   if c.timestamp_end   is not None else -1.0,
+            "source_type":      c.source_type or "text",
+            "source_url":       c.source_url  or "",
         }
 
     def _from_chroma(self, meta: dict, concept_id: str) -> IndexedConcept:
+        ts_start = meta.get("timestamp_start", -1.0)
+        ts_end   = meta.get("timestamp_end",   -1.0)
         return IndexedConcept(
-            concept_id=concept_id,
-            canonical_name=meta["canonical_name"],
-            explanation=meta["explanation"],
-            example=meta.get("example") or None,
-            difficulty=float(meta["difficulty"]),
-            source_chunk_ids=json.loads(meta.get("source_chunk_ids", "[]")),
-            segment_id=int(meta.get("segment_id", 0)),
-            keywords=json.loads(meta.get("keywords", "[]")),
+            concept_id      = concept_id,
+            canonical_name  = meta["canonical_name"],
+            explanation     = meta["explanation"],
+            example         = meta.get("example") or None,
+            difficulty      = float(meta["difficulty"]),
+            source_chunk_ids= json.loads(meta.get("source_chunk_ids", "[]")),
+            segment_id      = int(meta.get("segment_id", 0)),
+            keywords        = json.loads(meta.get("keywords", "[]")),
+            timestamp_start = float(ts_start) if ts_start >= 0 else None,
+            timestamp_end   = float(ts_end)   if ts_end   >= 0 else None,
+            source_type     = meta.get("source_type", "text"),
+            source_url      = meta.get("source_url") or None,
         )
 
     # ── NumPy fallback internals ──────────────────────────────────────────────
@@ -377,14 +391,18 @@ class VectorStore:
         for concept, vec in zip(concepts, embeddings):
             self._vectors.append(vec)
             self._metadata.append(IndexedConcept(
-                concept_id=concept.id,
-                canonical_name=concept.canonical_name,
-                explanation=concept.explanation,
-                example=concept.example,
-                difficulty=concept.difficulty,
-                source_chunk_ids=concept.source_chunk_ids,
-                segment_id=concept.segment_id,
-                keywords=concept.keywords,
+                concept_id      = concept.id,
+                canonical_name  = concept.canonical_name,
+                explanation     = concept.explanation,
+                example         = concept.example,
+                difficulty      = concept.difficulty,
+                source_chunk_ids= concept.source_chunk_ids,
+                segment_id      = concept.segment_id,
+                keywords        = concept.keywords,
+                timestamp_start = concept.timestamp_start,
+                timestamp_end   = concept.timestamp_end,
+                source_type     = concept.source_type,
+                source_url      = concept.source_url,
             ))
 
     def _search_numpy(self, query, top_k, difficulty_range, segment_filter):
